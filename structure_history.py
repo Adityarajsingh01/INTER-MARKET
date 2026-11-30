@@ -3,9 +3,10 @@
 import hashlib
 import json
 import math
+import time
 from datetime import date, timedelta
 
-from hourly_history import FAMILIES, FIRST_DAY, MARKETS, TENORS, month_index, package_code, today_utc, utc_stamp
+from hourly_history import CACHE, FAMILIES, FIRST_DAY, HOUR, MARKETS, TENORS, candle_preview, month_index, package_code, read_cache, today_utc, utc_stamp, write_cache
 
 INTERVALS = {
     "10m": (600_000, "5M", 7),
@@ -32,7 +33,8 @@ def request_parameters(params):
     if interval not in INTERVALS or not FIRST_DAY <= start <= through <= today:
         raise ValueError("Choose a supported interval and a date range from January 2021 through today (UTC).")
     legs, codes = parse_legs(require(params, "legs"), today)
-    return interval, start, through + timedelta(days=1), legs, codes
+    preview = candle_preview(params, start, through, interval == "1d")
+    return interval, start, through + timedelta(days=1), legs, codes, preview
 
 
 def parse_legs(payload, today):
@@ -108,31 +110,57 @@ def candles(path, duration):
     return bars
 
 
-def structure_bars(history, interval, start, end, legs, codes):
+def calculate_block(history, first, last, duration, source, legs, codes, *, cache_only=False):
+    lower, upper = utc_stamp(first) * 1000, utc_stamp(last) * 1000
+    warnings = set()
+    data = {}
+    ordered = sorted(codes)
+    # Bound each QuantHub response and reuse instrument blocks between strategies.
+    for i in range(0, len(ordered), 8):
+        chunk, error = history.cached_bars(f"structure-{source}-{(last - first).days}-{first}", set(ordered[i:i + 8]),
+                                           first, last, source, shared=True, cache_only=cache_only)
+        data.update(chunk)
+        if error:
+            warnings.add(error)
+    samples = {code: {bar[0]: bar[4] for bar in data.get(code, ()) if lower <= bar[0] < upper} for code in codes}
+    paths = [dict(weighted_path(weights, samples)) for weights in legs]
+    primary = paths[0]
+    differences = [{stamp: value - other[stamp] for stamp, value in primary.items() if stamp in other} for other in paths[1:]]
+    return [candles(sorted(path.items()), duration) for path in (*paths, *differences)], warnings
+
+
+def structure_bars(history, interval, start, end, legs, codes, preview=False, *, cache_only=False):
     duration, source, chunk_size = INTERVALS[interval]
-    # Align cache windows across requests and stay within QuantHub's practical response size.
+    if preview:
+        local = structure_bars(history, interval, start, end, legs, codes, cache_only=True)
+        if any(local["series"]):
+            return local
+        series, warnings = calculate_block(history, start, end, duration, source, legs, codes)
+        return {"series": series, "sample": source, "warnings": sorted(warnings)}
+    # The block boundaries are midnight UTC, shared by all supported candle intervals.
     epoch = FIRST_DAY.toordinal()
     first_index = start.toordinal() - (start.toordinal() - epoch) % chunk_size
     last_index = first_index + (end.toordinal() - 1 - first_index) // chunk_size * chunk_size
-    paths = [{} for _ in legs]
+    recipe = json.dumps([sorted(weights.items()) for weights in legs], separators=(",", ":"))
+    recipe_key = hashlib.sha256(recipe.encode()).hexdigest()[:24]
+    lower, upper = utc_stamp(start) * 1000, utc_stamp(end) * 1000
     warnings = set()
-    ordered = sorted(codes)
+    blocks = []
     for index in range(last_index, first_index - 1, -chunk_size):
         first, last = date.fromordinal(index), date.fromordinal(index + chunk_size)
-        lower = utc_stamp(max(first, start)) * 1000
-        upper = utc_stamp(min(last, end)) * 1000
-        data = {}
-        # Limit each upstream response while using the same calendar blocks for every strategy.
-        for i in range(0, len(ordered), 8):
-            chunk, error = history.cached_bars(f"structure-{source}-{chunk_size}-{first}", set(ordered[i:i + 8]),
-                                               first, last, source, shared=True)
-            data.update(chunk)
-            if error:
-                warnings.add(error)
-        samples = {code: {bar[0]: bar[4] for bar in data.get(code, ()) if lower <= bar[0] < upper} for code in codes}
-        for path, weights in zip(paths, legs):
-            path.update(weighted_path(weights, samples))
-    primary = paths[0]
-    differences = [{stamp: value - other[stamp] for stamp, value in primary.items() if stamp in other} for other in paths[1:]]
-    return {"series": [candles(sorted(path.items()), duration) for path in (*paths, *differences)],
-            "sample": source, "warnings": sorted(warnings)}
+        cache_path = CACHE / "daily-strategies-v1" / f"{first}-{recipe_key}.json.gz" if interval == "1d" else None
+        block, saved = read_cache(cache_path) if cache_path else (None, 0)
+        if block is None or (not cache_only and saved < utc_stamp(last) + HOUR and time.time() - saved >= 300):
+            block, errors = calculate_block(history, first, last, duration, source, legs, codes, cache_only=cache_only)
+            warnings.update(errors)
+            if cache_path and not cache_only and not errors:
+                try:
+                    write_cache(cache_path, block)
+                except OSError:
+                    pass  # The chart can still use the candles computed for this request.
+        blocks.append(block)
+    series = [[] for _ in range(2 * len(legs) - 1)]
+    for block in reversed(blocks):
+        for result, bars in zip(series, block):
+            result.extend(bar for bar in bars if lower <= bar[0] < upper)
+    return {"series": series, "sample": source, "warnings": sorted(warnings)}

@@ -36,6 +36,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class QuantHubAuthorizationError(RuntimeError):
+    pass
+
+
 class QuantHub:
     def __init__(self, env_file, *, ohlc_spacing=2.1):
         settings = {}
@@ -75,6 +79,8 @@ class QuantHub:
                     raise RuntimeError(f"QuantHub returned a different format for {endpoint}.")
                 return payload
             except HTTPError as error:
+                if error.code in (401, 403):
+                    raise QuantHubAuthorizationError(f"QuantHub returned HTTP {error.code} for {endpoint}.") from None
                 if error.code != 429 or attempt or not protected:
                     raise RuntimeError(f"QuantHub returned HTTP {error.code} for {endpoint}.") from None
                 try:

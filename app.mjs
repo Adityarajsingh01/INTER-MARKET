@@ -6,11 +6,12 @@ import {
 import { formatValue, redrawCharts, showChart, sparkline } from './chart.mjs';
 import { mountHourly } from './hourly.mjs';
 import { createPriceOhlc, mountStrategyHistory } from './strategy-history.mjs';
-import { mountStructures } from './structures.mjs';
+import { mountStructures, readStructures, structurePresets } from './structures.mjs';
 import { mountMarketSignals } from './market-signals.mjs';
+import { mountIntermarketComparison } from './intermarket-comparison.mjs';
 
 const main = document.querySelector('#main');
-const titles = { vwap: 'VWAP Board', prices: 'Live Prices', hourly: 'Hourly History', curves: 'Curves', strategies: 'Strategies', structures: 'Structures', simulator: 'Simulator', signals: 'Market Signals' };
+const titles = { vwap: 'VWAP Board', prices: 'Live Prices', compare: 'Intermarket Compare', hourly: 'Hourly History', curves: 'Curves', strategies: 'Strategies', structures: 'Structures', simulator: 'Simulator', signals: 'Market Signals' };
 const descriptions = {
   vwap: 'Compare listed futures, calendar spreads, and butterflies across the three rates markets.',
   prices: 'Watch live spreads, flies, and saved strategies across quarterly deliveries.',
@@ -38,6 +39,7 @@ const intermarketGroups = Object.fromEntries(['spread', 'fly'].map(family => [fa
   })),
 }))]));
 const allMarketOptions = [['all', 'All markets'], ...markets.map(m => [m.id, marketName[m.id]])];
+const doubleFlyTenors = [3, 6, 9, 12];
 const priceStructures = [
   ['3MS vs 12MS (4:1) · Q−1', ['spread', 3, 4], ['spread', 12, -1, -1]],
   ['3MS vs 6MS · Q+1', ['spread', 3, 1], ['spread', 6, -1, 1]],
@@ -46,6 +48,7 @@ const priceStructures = [
   ['3MS vs 6MF · Q+1', ['spread', 3, 1], ['fly', 6, -1, 1]],
   ['6MS vs 12MS · Q+2', ['spread', 6, 1], ['spread', 12, -1, 2]],
   ['6MS vs 12MF · Q+1', ['spread', 6, 1], ['fly', 12, -1, 1]],
+  ...doubleFlyTenors.map(tenor => [`${tenor}M double fly`, ['fly', tenor, 1], ['fly', tenor, -1, tenor / 3]]),
 ].map(([name, ...terms]) => ({
   id: name, name,
   legs: terms.map(([family, tenor, weight, offset = 0]) => ({ market: 'same', family, tenor, weight, offset })),
@@ -96,6 +99,8 @@ const presets = {
     { family: 'spread', tenor: 6, market: 'SR3', weight: 1, offset: 0 },
     { family: 'spread', tenor: 6, market: 'SO3', weight: -1, offset: 0 },
   ] },
+  ...Object.fromEntries(doubleFlyTenors.map(tenor => [`double-fly-${tenor}`,
+    priceStructures.find(structure => structure.name === `${tenor}M double fly`)])),
 };
 const readStored = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
@@ -148,6 +153,7 @@ let hourlyScreen;
 let strategyHistory;
 let structuresScreen;
 let signalsScreen;
+let comparisonScreen;
 let priceOhlc;
 
 function applyTheme(value) {
@@ -281,7 +287,7 @@ function pointCell(point, unit, rankButton) {
   const tone = {
     'L1 VWAP': 'live', 'VWAP legs': 'live', Implied: 'implied', 'Implied legs': 'implied', Scenario: 'scenario',
   }[point.source] ?? '';
-  const rankMarkup = point.percentile && rankButton ? percentileButton(point, rankButton, 'tag strategy-percentile') : '';
+  const rankMarkup = point.percentile && rankButton ? percentileButton(point, rankButton, 'tag strategy-percentile', 'both') : '';
   return `<td class="number-cell as-num">${formatValue(point.value, unit)}${badge(point.source, tone)}${rankMarkup}</td>`;
 }
 
@@ -318,6 +324,45 @@ function rankSelector(key) {
   return `[data-rank-key="${CSS.escape(key)}"]`;
 }
 
+function syncAttributes(element, next) {
+  for (const name of element.getAttributeNames()) {
+    if (!next.hasAttribute(name)) element.removeAttribute(name);
+  }
+  for (const { name, value } of next.attributes) {
+    if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+  }
+}
+
+function updateHeatRows(currentTable, nextTable) {
+  if (!currentTable?.matches('.heat-table') || !nextTable?.matches('.heat-table') ||
+      currentTable.tHead.outerHTML !== nextTable.tHead.outerHTML ||
+      currentTable.tBodies.length !== nextTable.tBodies.length) return false;
+  const currentGroups = [...currentTable.tBodies], nextGroups = [...nextTable.tBodies];
+  if (currentGroups.some((body, index) => body.rows.length !== nextGroups[index].rows.length ||
+      [...body.rows].some((row, i) => row.cells.length !== nextGroups[index].rows[i].cells.length))) return false;
+  currentGroups.forEach((body, groupIndex) => [...body.rows].forEach((row, rowIndex) => {
+    const freshRow = nextGroups[groupIndex].rows[rowIndex];
+    [...row.cells].forEach((cell, index) => {
+      const fresh = freshRow.cells[index];
+      if (cell.outerHTML === fresh.outerHTML) return;
+      const original = [...cell.children], updated = [...fresh.children];
+      // Keep interactive price buttons mounted while the live quotes change.
+      if (!original[0]?.dataset.ohlcKey || original.length !== updated.length || original.some((button, i) =>
+        button.tagName !== updated[i].tagName || button.dataset.ohlcKey !== updated[i].dataset.ohlcKey ||
+        button.dataset.rankKey !== updated[i].dataset.rankKey)) {
+        cell.replaceWith(fresh.cloneNode(true));
+        return;
+      }
+      syncAttributes(cell, fresh);
+      original.forEach((button, i) => {
+        syncAttributes(button, updated[i]);
+        if (button.textContent !== updated[i].textContent) button.textContent = updated[i].textContent;
+      });
+    });
+  }));
+  return true;
+}
+
 function paintScrollableTable(id, markup) {
   const host = document.getElementById(id);
   if (host.dataset.markup === markup) return;
@@ -340,7 +385,7 @@ function paintScrollableTable(id, markup) {
   const focusedOhlc = scroll.contains(active) ? active.dataset.ohlcKey : null;
   const focusedCurve = scroll.contains(active) ? active.dataset.priceCurveKey : null;
   scroll.className = next.className;
-  scroll.replaceChildren(...next.childNodes);
+  if (!updateHeatRows(scroll.firstElementChild, next.firstElementChild)) scroll.replaceChildren(...next.childNodes);
   const footer = scroll.nextElementSibling;
   const nextFooter = next.nextElementSibling;
   if (footer?.outerHTML !== nextFooter?.outerHTML) {
@@ -465,10 +510,10 @@ function priceBoardShell() {
             ['12', '12 starts'], ['24', '24 starts'], ['all', 'All starts'],
           ], priceFilters.horizon, 'data-price-filter="horizon"')}</label>
           <label class="check"><input type="checkbox" data-price-filter="earlier"${checked(priceFilters.earlier)}>Earlier contracts</label>
-          ${select('Display values', [['percentile', 'Price + percentile'], ['level', 'Level (bp)'], ['change', 'Change (bp)']],
+          ${select('Display values', [['percentile', 'Price + percentile'], ['zscore', 'Price + z-score'], ['level', 'Level (bp)'], ['change', 'Change (bp)']],
             priceFilters.mode, 'data-price-filter="mode"')}
           <label id="price-history-filter" class="input-label" hidden>Lookback
-            ${select('Percentile lookback', lookbackOptions,
+            ${select('Historical lookback', lookbackOptions,
               priceFilters.lookback, 'data-price-filter="lookback"')}</label>
           <label class="input-label">Alert gap (bp)
             <input id="price-alert-gap" type="number" min="0" step="0.01" value="${priceFilters.alertGap}" required>
@@ -508,8 +553,8 @@ function priceBoardShell() {
       <div id="settlement-key" class="price-key"><span><i class="heat-up heat-mid"></i>Above settlement</span>
         <span><i class="heat-down heat-mid"></i>Below settlement</span>
         <span><i class="heat-flag-key"></i>Off-scale listed quote</span></div>
-      <div id="percentile-key" class="price-key" hidden><span><i class="heat-up heat-mid"></i>Higher rank</span>
-        <span><i class="heat-down heat-mid"></i>Lower rank</span>
+      <div id="percentile-key" class="price-key" hidden><span><i class="heat-up heat-mid"></i><span id="price-stat-high">Higher rank</span></span>
+        <span><i class="heat-down heat-mid"></i><span id="price-stat-low">Lower rank</span></span>
         <span id="price-history-status"></span></div>
     </footer>
     </div>
@@ -558,18 +603,20 @@ function heatCell(point, mode, inspection) {
   if (!Number.isFinite(point?.value)) return `<td class="heat-value value-empty${flag}"
     title="${escape(tooltipTitle)}">${ohlcPrice('—', inspection)}</td>`;
   const levelText = formatValue(point.value, 'bp');
-  if (mode === 'percentile') {
+  if (mode === 'percentile' || mode === 'zscore') {
     const rank = point.percentile;
-    const deviation = rank.value === null ? 0 : rank.value - 50;
+    const useZScore = mode === 'zscore';
+    const score = useZScore ? rank.zScore : rank.value;
+    const deviation = useZScore ? score ?? 0 : (score ?? 50) - 50;
     const magnitude = Math.abs(deviation);
-    const direction = magnitude < 5 ? '' : deviation > 0 ? 'heat-up' : 'heat-down';
-    const strength = magnitude >= 30 ? 'heat-high' : magnitude >= 15 ? 'heat-mid' : 'heat-low';
+    const direction = magnitude < (useZScore ? .5 : 5) ? '' : deviation > 0 ? 'heat-up' : 'heat-down';
+    const strength = magnitude >= (useZScore ? 2 : 30) ? 'heat-high' : magnitude >= (useZScore ? 1 : 15) ? 'heat-mid' : 'heat-low';
     const level = `${point.source} ${levelText} bp`;
-    const tooltip = `${tooltipTitle}\n${level}\n${rankDetails(rank)}`;
+    const tooltip = `${tooltipTitle}\n${level}\n${rankDetails(rank, mode)}`;
     return `<td class="heat-value heat-paired as-num ${direction} ${direction ? strength : ''}${flag}"
       title="${escape(tooltip)}" aria-label="${escape(tooltip)}">
       ${ohlcPrice(levelText, inspection, point.value)}
-      ${percentileButton(point, inspection, `heat-rank${rank.value === null ? ' value-empty' : ''}`)}
+      ${percentileButton(point, inspection, `heat-rank${score === null ? ' value-empty' : ''}`, mode)}
     </td>`;
   }
   const change = Number.isFinite(point.reference) ? point.value - point.reference : null;
@@ -592,7 +639,7 @@ function ohlcSelector(key) {
 function ohlcPrice(text, inspection, livePrice) {
   if (!inspection.chart) return `<span class="heat-price">${text}</span>`;
   const key = JSON.stringify(inspection.key);
-  visibleOhlc.set(key, { makeTarget: inspection.chart, livePrice, ranges: inspection.ranges });
+  visibleOhlc.set(key, { makeTarget: inspection.chart, livePrice, ranges: inspection.ranges, closes: inspection.closes });
   return `<button class="heat-price price-ohlc-button" type="button" data-ohlc-key="${escape(key)}" aria-haspopup="dialog"
     aria-label="${escape(`Open OHLC chart for ${inspection.label}${text === '—' ? '' : `, ${text} bp`}`)}">${text}</button>`;
 }
@@ -637,8 +684,7 @@ function strategyPriceRow(strategy, id, reader, history, available) {
   };
 }
 
-function boardRanges(row, start, point) {
-  const rows = row.historyRows(rangeHistory.history, start, point);
+function boardRanges(rows) {
   if (!rangeHistory.ranges.has(rows)) rangeHistory.ranges.set(rows, closingRanges(rows, rangeHistory.today));
   return rangeHistory.ranges.get(rows);
 }
@@ -682,20 +728,32 @@ function paintRangeMonitor() {
     : `<p class="empty">${rangeFilters.alerts ? 'No range alerts for this selection.' : 'No products or strategies match these filters.'}</p>`);
 }
 
-function percentileButton(point, { key, label, context = label, kind }, className) {
+const zScoreLabel = score => score === null ? '—' : `${formatValue(score, 'bp', true)}σ`;
+
+function percentileButton(point, { key, label, context = label, kind }, className, mode) {
   const { percentile: rank } = point;
   const id = JSON.stringify(key);
   visiblePercentiles.set(id, { point, context, kind, lookback: priceHistory.window, today: priceHistory.today });
-  const name = rank.value === null ? 'percentile history' : `percentile ${rank.value.toFixed(1)}`;
+  const percentile = rank.value === null ? '—' : `${Math.round(rank.value)}%`;
+  const zScore = zScoreLabel(rank.zScore);
+  const value = mode === 'zscore' ? zScore : mode === 'both' ? `${percentile} · Z ${zScore}` : percentile;
+  const metric = mode === 'zscore' ? 'z-score' : mode === 'both' ? 'percentile and z-score' : 'percentile';
   return `<button type="button" class="${className}" data-rank-key="${escape(id)}" aria-haspopup="dialog"
-    title="${escape(rankDetails(rank))}" aria-label="${escape(`Inspect ${label} ${name}`)}"
-    >${rank.value === null ? '—' : `${Math.round(rank.value)}%`}</button>`;
+    title="${escape(rankDetails(rank, mode))}" aria-label="${escape(`Inspect ${label} ${metric}: ${value}`)}"
+    >${value}</button>`;
 }
 
-function rankDetails(rank) {
-  const result = rank.value === null
+function zScoreDetails(rank) {
+  if (rank.count < minimumPercentileDays) return `Z-score unavailable · ${rank.count} of at least ${minimumPercentileDays} daily observations`;
+  if (rank.zScore === null) return 'Z-score unavailable · historical closes have no measurable variation';
+  return `Z-score ${zScoreLabel(rank.zScore)} · Mean ${formatValue(rank.mean, 'bp')} bp · Std. dev. ${formatValue(rank.standardDeviation, 'bp')} bp`;
+}
+
+function rankDetails(rank, mode) {
+  const percentile = rank.value === null
     ? `Percentile unavailable · ${rank.count} of at least ${minimumPercentileDays} daily observations`
     : `Percentile ${rank.value.toFixed(1)} · ${rank.below} below, ${rank.tied} tied, ${rank.count} total`;
+  const result = mode === 'zscore' ? zScoreDetails(rank) : mode === 'both' ? `${percentile}\n${zScoreDetails(rank)}` : percentile;
   const period = rank.count ? ` · ${historicalDate(rank.first)} to ${historicalDate(rank.last)}` : '';
   const rangeLabel = rank.count ? `\nHistorical range ${formatValue(rank.low, 'bp')} to ${formatValue(rank.high, 'bp')} bp` : '';
   return `${priceFilters.lookback}-day ${result}\n${rank.basis}${period}${rangeLabel}`;
@@ -831,7 +889,8 @@ function priceMatrix(starts, groups, title, groupName, empty, mode, rowName = 'M
       const point = row.read(start);
       const peers = matches?.get(start).get(row.id);
       const hasChart = row.hasChart(start);
-      const ranges = row.historyRows && (hasChart || Number.isFinite(point?.value)) ? boardRanges(row, start, point) : undefined;
+      const closes = row.historyRows && (hasChart || Number.isFinite(point?.value)) ? row.historyRows(rangeHistory.history, start, point) : undefined;
+      const ranges = closes ? boardRanges(closes) : undefined;
       const extremes = ranges?.map(range => rangeBoundary(point?.value, range, rangeFilters.alertGap));
       const rangeAlert = ranges?.flatMap(({ days, low, high }, index) => {
         const extreme = extremes[index];
@@ -843,7 +902,7 @@ function priceMatrix(starts, groups, title, groupName, empty, mode, rowName = 'M
           `${market} (${formatValue(gap / 100, 'bp')} bp apart)`).join(', ')}` : '',
         exactMatch: peers?.some(({ gap }) => gap === 0),
         rangeAlert: rangeAlert ? `Range alert · ${rangeAlert}` : '',
-        chart: hasChart ? () => row.chart(start, label) : null, ranges,
+        chart: hasChart ? () => row.chart(start, label) : null, ranges, closes,
         context: group.detail && group.detail !== group.label ? `${label} · ${group.detail}` : label,
       };
       if (ranges) rangeEntries.push({
@@ -879,17 +938,19 @@ function updatePriceBoard() {
     }
   }
   const reader = liveBoardReader(book, feed.quotes);
-  const percentileMode = priceFilters.mode === 'percentile';
-  const history = percentileMode ? selectedHistory() : null;
-  if (percentileMode) {
+  const zScoreMode = priceFilters.mode === 'zscore';
+  const history = priceFilters.mode === 'percentile' || zScoreMode ? selectedHistory() : null;
+  if (history) {
     const window = Number(priceFilters.lookback);
     document.querySelector('#price-history-status').textContent = history.latest === null
       ? `No QuantHub closes in the last ${window} days`
       : `QuantHub daily closes through ${historicalDate(history.latest)} · at least ${minimumPercentileDays} observations`;
   }
-  document.querySelector('#price-history-filter').hidden = !percentileMode;
-  document.querySelector('#settlement-key').hidden = percentileMode;
-  document.querySelector('#percentile-key').hidden = !percentileMode;
+  document.querySelector('#price-history-filter').hidden = !history;
+  document.querySelector('#settlement-key').hidden = Boolean(history);
+  document.querySelector('#percentile-key').hidden = !history;
+  document.querySelector('#price-stat-high').textContent = zScoreMode ? 'Above mean' : 'Higher rank';
+  document.querySelector('#price-stat-low').textContent = zScoreMode ? 'Below mean' : 'Lower rank';
   const alertText = priceFilters.alertGap === 0 ? 'Matching market prices blink'
     : `Matching market prices blink · Within ${formatValue(priceFilters.alertGap, 'bp')} bp outlined`;
   const alertKey = document.querySelector('#price-alert-key');
@@ -908,7 +969,7 @@ function updatePriceBoard() {
       historyRows: (sample, start, point) => sample.packageRows(id, family, start, tenor, point),
       read(start) {
         const point = reader(id, family, start, tenor);
-        return percentileMode && Number.isFinite(point?.value)
+        return history && Number.isFinite(point?.value)
           ? rankedPoint(point, history, sample => sample.rank(id, family, start, tenor, point))
           : point;
       },
@@ -997,7 +1058,7 @@ function updatePriceBoard() {
   if (latestFailed) {
     const impact = book.historyRefreshedAt === null
       ? 'Awaiting the first successful refresh.'
-      : 'Percentiles use the last successful history and may be stale.';
+      : 'Percentiles and z-scores use the last successful history and may be stale.';
     warningText = `QuantHub refresh failed ${londonRefreshTime.format(failedAt)} London. ${impact}`;
   }
   if (warning.textContent !== warningText) warning.textContent = warningText;
@@ -1072,7 +1133,7 @@ function strategyShell() {
     <div class="panel-head"><div><h2>Strategy preview</h2><p>Values are in basis points. Outright price points are multiplied by 100.</p></div></div>
     <div class="toolbar">
       <div class="control-group" id="strategy-delivery-filters">${dateControls(strategyDates)}</div>
-      <label class="input-label">Lookback ${select('Strategy percentile lookback',
+      <label class="input-label">Lookback ${select('Strategy historical lookback',
         lookbackOptions, priceFilters.lookback, 'id="strategy-lookback"')}</label>
     </div>
     <p class="notice" id="feed-notice" hidden></p>
@@ -1115,8 +1176,8 @@ function updateStrategy() {
   paintScrollableTable('strategy-table', valueTable(data, { tall: true, rowType: 'Start delivery', strategyFormula: formula }));
   document.querySelector('#strategy-lookback').disabled = !history;
   document.querySelector('#strategy-history-note').textContent = history
-    ? 'Select a percentile to see the QuantHub dates, leg closes, and strategy values behind it.'
-    : 'Select Live VWAP to preview percentiles.';
+    ? 'Select a percentile or z-score to inspect the QuantHub daily closes behind it.'
+    : 'Select Live VWAP to preview percentiles and z-scores.';
   updateFeedNotice();
   updateOpenPercentile();
 }
@@ -1153,7 +1214,7 @@ function paintPercentileHistory(rank, kind, observations) {
   const method = hasLegs ? 'Each day uses the sum of the weighted leg closes.' : `Each observation is the listed ${kind} close.`;
   const conversion = rank.legs.some(leg => leg.family === 'out') ? ' Outright price points are multiplied by 100 to convert to bp.' : '';
   percentileDialog.querySelector('#percentile-method').textContent =
-    `Percentile = 100 × (below + 0.5 × tied) ÷ observation count. ${method}${conversion}`;
+    `Z-score = (shown price − mean close) ÷ sample standard deviation. Percentile = 100 × (below + 0.5 × tied) ÷ observation count. ${method}${conversion}`;
   return percentileDialog.querySelectorAll('#percentile-observations tbody td:last-child');
 }
 
@@ -1204,7 +1265,7 @@ function updateOpenPercentile() {
   const priceStatus = live ? 'Live' : 'Last available';
   const referenceLabel = `${priceStatus} price`;
   percentileDialog.querySelector('#percentile-summary').textContent =
-    `${priceStatus} ${kind} ${percentileNumberFormat.format(point.value)} bp · ${result} · ${rank.below} below · ${rank.tied} tied · ${rank.count} observations`;
+    `${priceStatus} ${kind} ${percentileNumberFormat.format(point.value)} bp · ${zScoreDetails(rank)} · ${result} · ${rank.below} below · ${rank.tied} tied · ${rank.count} observations`;
   percentileDialog.querySelector('#percentile-live-key').textContent = `${referenceLabel} · ${formatValue(point.value, 'bp')} bp`;
   const relation = ['Below', 'Tied', 'Above'];
   openPercentile.observations.forEach(([, value], index) => {
@@ -1381,6 +1442,24 @@ function updateSimulator(reset = false) {
   updateFeedNotice();
 }
 
+function comparisonGroups() {
+  const packages = (family, periods) => periods.map(tenor => ({
+    key: `${family}/${tenor}`, name: typeLabel(family, tenor),
+    legs: [{ market: 'same', family, tenor, offset: 0, weight: 1 }],
+  }));
+  const named = (items, prefix) => items.map(item => ({ ...item, key: `${prefix}/${item.id}` }));
+  return [
+    ['Outrights', packages('out', [0])],
+    ['Spreads', packages('spread', strategyTenors)],
+    ['Flies', packages('fly', strategyTenors)],
+    ['Double flies', named(priceStructures.slice(-doubleFlyTenors.length), 'quarterly')],
+    ['Quarterly structures', named(priceStructures.slice(0, -doubleFlyTenors.length), 'quarterly')],
+    ['Structure presets', named(structurePresets, 'preset')],
+    ['Custom structures', named(readStructures(), 'structure')],
+    ['Saved strategies', named(saved, 'saved')],
+  ];
+}
+
 function showScreen() {
   priceOhlc?.close();
   if (priceCurveDialog.open) priceCurveDialog.close();
@@ -1392,10 +1471,12 @@ function showScreen() {
   structuresScreen = undefined;
   signalsScreen?.dispose();
   signalsScreen = undefined;
+  comparisonScreen = undefined;
   const route = location.hash.slice(1);
   screen = Object.hasOwn(titles, route) ? route : 'vwap';
-  document.body.classList.toggle('price-board-screen', screen === 'prices' || screen === 'signals');
+  document.body.classList.toggle('price-board-screen', ['prices', 'signals', 'compare'].includes(screen));
   document.body.classList.toggle('signals-screen', screen === 'signals');
+  document.body.classList.toggle('comparison-screen', screen === 'compare');
   document.querySelector('#breadcrumb').textContent = titles[screen];
   document.querySelectorAll('nav a').forEach(link => {
     if (link.hash === `#${screen}`) link.setAttribute('aria-current', 'page');
@@ -1407,6 +1488,9 @@ function showScreen() {
   else if (screen === 'strategies') strategyShell();
   else if (screen === 'structures') structuresScreen = mountStructures(main, book, () => feed);
   else if (screen === 'signals') signalsScreen = mountMarketSignals(main, () => book, () => feed, priceStructures, () => saved);
+  else if (screen === 'compare') comparisonScreen = mountIntermarketComparison(main, {
+    getBook: () => book, getFeed: () => feed, getGroups: comparisonGroups, formulaFor,
+  });
   else if (screen === 'simulator') simulatorShell();
   else marketShell();
   main.removeAttribute('aria-busy');
@@ -1416,6 +1500,7 @@ function updateScreen() {
   if (!book || screen === 'hourly' || screen === 'structures') return;
   if (screen === 'prices') updatePriceBoard();
   else if (screen === 'signals') signalsScreen?.update();
+  else if (screen === 'compare') comparisonScreen?.update();
   else if (screen === 'strategies') updateStrategy();
   else if (screen === 'simulator') updateSimulator();
   else updateMarket();
@@ -1446,7 +1531,7 @@ main.addEventListener('click', event => {
       const priceHost = target.closest('.price-panel-table, #price-ranges');
       priceOhlc.open(entry.makeTarget(), () => target.isConnected ? target.focus({ preventScroll: true })
         : priceHost?.querySelector(ohlcSelector(key))?.focus({ preventScroll: true }), key,
-        () => feed.state === 'connected' ? visibleOhlc.get(key)?.livePrice : undefined, entry.ranges);
+        () => feed.state === 'connected' ? visibleOhlc.get(key)?.livePrice : undefined, entry.ranges, entry.closes);
     }
     return;
   }
@@ -1686,7 +1771,7 @@ async function refreshFeed() {
     const selectSource = document.querySelector('#data-source');
     if (selectSource) selectSource.value = 'live';
   }
-  if ((source === 'live' || screen === 'prices' || screen === 'signals') && (switched || old.received !== feed.received || old.state !== feed.state ||
+  if ((source === 'live' || ['prices', 'signals', 'compare'].includes(screen)) && (switched || old.received !== feed.received || old.state !== feed.state ||
     old.failedBatches !== feed.failedBatches || Object.keys(old.quotes).length !== Object.keys(feed.quotes).length)) updateScreen();
   hourlyScreen?.updateCurrent();
   structuresScreen?.update();
@@ -1752,12 +1837,12 @@ async function loadCatalogue() {
 }
 
 async function checkPublishedHistory() {
-  const viewing = () => screen === 'prices' || screen === 'signals' || (screen === 'strategies' && source === 'live');
+  const viewing = () => ['prices', 'signals', 'compare'].includes(screen) || (screen === 'strategies' && source === 'live');
   if (!viewing() || document.hidden || historyCheckRunning) return;
   historyCheckRunning = true;
   try {
     const updated = await loadCatalogue();
-    if (viewing() && (updated || ((screen === 'strategies' || priceFilters.mode === 'percentile')
+    if (viewing() && (updated || screen === 'compare' || ((screen === 'strategies' || ['percentile', 'zscore'].includes(priceFilters.mode))
       && priceHistory?.today !== londonDay()))) updateScreen();
   } catch {
     // Keep the published history visible while the local server is unavailable.
@@ -1783,6 +1868,7 @@ window.addEventListener('storage', event => {
   if (!book) return;
   if (screen === 'prices') updatePriceBoard();
   if (screen === 'signals') signalsScreen?.update();
+  if (screen === 'compare') comparisonScreen?.update();
   if (screen === 'strategies') main.querySelector('.saved-list').innerHTML = savedList();
   if (screen === 'simulator') {
     if (sim.output.startsWith('saved/') && !saved.some(item => `saved/${item.id}` === sim.output)) sim.output = 'spread/3';

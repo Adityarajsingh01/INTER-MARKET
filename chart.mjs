@@ -222,6 +222,16 @@ function draw(canvas) {
     return visible.reduce((best, index) =>
       Math.abs(x(starts[index]) - pointer) < Math.abs(x(starts[best]) - pointer) ? index : best);
   };
+  const pinned = visible.find(index => starts[index] === model.selectedStart);
+  if (pinned != null) {
+    ctx.strokeStyle = palette.getPropertyValue('--plot-reference').trim();
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x(starts[pinned]), top);
+    ctx.lineTo(x(starts[pinned]), bottom);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
   if (!visible.includes(hover)) return;
   const hoverX = x(starts[hover]);
   ctx.strokeStyle = palette.getPropertyValue('--plot-crosshair').trim();
@@ -267,6 +277,12 @@ export function showChart(container, data) {
       const model = charts.get(canvas);
       model.hover = null;
       draw(canvas);
+    });
+    canvas.addEventListener('click', event => {
+      const model = charts.get(canvas);
+      if (!model.onSelectStart || !model.plot || event.offsetY < model.plot.top || event.offsetY > model.plot.bottom) return;
+      const index = model.nearest?.(event.offsetX);
+      if (index != null) model.onSelectStart(model.starts[index]);
     });
     canvas.addEventListener('wheel', event => {
       const model = charts.get(canvas);

@@ -159,6 +159,9 @@ export function createPriceOhlc() {
       <button class="button small" type="submit">Load candles</button>
     </form>
     <p class="notice" role="status"></p>
+    <figure class="price-close-preview" hidden>
+      <figcaption>QuantHub daily closes</figcaption><div class="chart-shell"></div>
+    </figure>
     <div class="price-ohlc-content" hidden>
       <div class="structure-chart-info"><div class="control-group" aria-label="Chart zoom and pan">
         ${[['left', 'Pan left', '←'], ['out', 'Zoom out', '−'], ['in', 'Zoom in', '+'], ['right', 'Pan right', '→'], ['reset', 'Reset zoom', 'Reset zoom'], ['all', 'All candles', 'All']].map(([action, label, icon]) =>
@@ -191,6 +194,7 @@ export function createPriceOhlc() {
   const form = dialog.querySelector('.price-ohlc-filters');
   const status = dialog.querySelector('[role="status"]');
   const content = dialog.querySelector('.price-ohlc-content');
+  const closePreview = dialog.querySelector('.price-close-preview');
   const canvas = dialog.querySelector('canvas');
   const readout = dialog.querySelector('.structure-chart-readout');
   const count = dialog.querySelector('.price-ohlc-count');
@@ -206,7 +210,7 @@ export function createPriceOhlc() {
   const candleCache = new Map();
   const observer = new ResizeObserver(draw);
   observer.observe(canvas);
-  let target, request, restoreFocus, bars = [], start = 0, size = 0, initialSize = 0, hover, drag, plot;
+  let target, request, restoreFocus, publishedCloses = [], bars = [], start = 0, size = 0, initialSize = 0, hover, drag, plot;
   let annotationKey, readLive, picking = false, levels = [];
   let ranges = [], automaticLevels = [];
   const value = price => formatValue(price, 'bp');
@@ -392,6 +396,7 @@ export function createPriceOhlc() {
     report([method, 'UTC', 'Basis points', preview ? 'Loading older candles…' : '', ...data.warnings].filter(Boolean).join(' · '),
       data.warnings.length > 0);
     bars = next;
+    closePreview.hidden = true;
     content.hidden = false;
     initialSize = interval === '1d' ? bars.length : Math.min(100, bars.length);
     if (keepViewport) move(Math.max(0, bars.findIndex(bar => bar[0] >= firstVisible)), size);
@@ -423,6 +428,7 @@ export function createPriceOhlc() {
     const current = request = new AbortController();
     const { interval, from, through } = Object.fromEntries(new FormData(form));
     content.hidden = true;
+    closePreview.hidden = true;
     setPicking(false);
     plot = undefined;
     if (!from || !through || from > through) { report('Choose a valid date range.', true); return; }
@@ -439,22 +445,46 @@ export function createPriceOhlc() {
     }
     const endpoint = `/api/${native ? 'hourly' : 'structure-bars'}?`;
     const url = endpoint + params;
+    const full = cachedCandles(url);
+    if (full) {
+      showCandles(full, native, interval);
+      return;
+    }
+    if (interval === '1d') {
+      const first = Date.parse(from) / 86_400_000, last = Date.parse(through) / 86_400_000;
+      const rows = publishedCloses.filter(([day]) => day >= first && day <= last);
+      if (rows.length) {
+        closePreview.hidden = false;
+        showChart(closePreview.querySelector('.chart-shell'), {
+          label: `${target.label} daily close preview`, unit: 'bp', starts: rows.map(([day]) => day),
+          tickLabel: day => axisLabel.format(day * 86_400_000), describe: day => axisLabel.format(day * 86_400_000),
+          series: [{ id: 'SR3', label: 'Daily close', points: rows.map(([, value]) => ({ value })) }],
+        });
+        report('Showing published daily closes while QuantHub candlesticks load…');
+      }
+    }
+    let fullFinished = false;
     try {
-      if (interval === '1d' && !cachedCandles(url)) {
-        for (const days of native ? [14] : [14, 180]) {
-          const previewStart = new Date(Date.parse(through) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
-          if (from >= previewStart) break;
+      if (interval === '1d') {
+        const previewStart = new Date(Date.parse(through) - 20 * 86_400_000).toISOString().slice(0, 10);
+        if (from < previewStart) {
           const preview = new URLSearchParams(params);
           preview.set('from', previewStart);
-          const recent = await fetchCandles(endpoint + preview, current.signal).catch(() => null);
+          preview.set('preview', '1');
+          const recent = fetchCandles(endpoint + preview, current.signal).then(data => {
+            if (!current.signal.aborted && !fullFinished) showCandles(data, native, interval, true);
+          }).catch(() => {});
+          // Give the small request a head start without blocking a cache hit for the full chart.
+          await Promise.race([recent, new Promise(resolve => setTimeout(resolve, 150))]);
           if (current.signal.aborted) return;
-          if (recent) showCandles(recent, native, interval, true);
         }
       }
       const data = await fetchCandles(url, current.signal);
       if (!current.signal.aborted) showCandles(data, native, interval);
     } catch (error) {
       if (!current.signal.aborted) report(content.hidden ? error.message : `Recent candles shown. ${error.message}`, true);
+    } finally {
+      fullFinished = true;
     }
   }
 
@@ -526,10 +556,11 @@ export function createPriceOhlc() {
   });
 
   return {
-    open(selection, focus, key, livePrice, historicalRanges = []) {
+    open(selection, focus, key, livePrice, historicalRanges = [], closeRows = []) {
       target = selection;
       restoreFocus = focus;
       readLive = livePrice;
+      publishedCloses = [...closeRows].sort(([first], [second]) => first - second);
       annotationKey = `intermarket-ohlc-levels-v1:${key}`;
       try {
         const stored = JSON.parse(localStorage.getItem(annotationKey) ?? '[]');

@@ -366,6 +366,9 @@ dialog::backdrop { background: #11223c75; }
 #price-delivery-values .table-scroll { max-height: 210px; border: 1px solid var(--line); border-radius: 6px; }
 .price-ohlc-dialog { width: min(1160px, calc(100% - 26px)); max-height: calc(100% - 26px); padding: 16px; }
 .price-ohlc-dialog .dialog-head { margin-bottom: 12px; }
+.price-close-preview { margin: 0; padding: 10px 0 0; }
+.price-close-preview figcaption { margin: 0 14px; color: var(--muted); font-size: 12px; }
+.price-close-preview .chart-shell { height: clamp(220px, 42vh, 420px); }
 .price-ohlc-plot { height: clamp(260px, 45vh, 510px); }
 .price-ohlc-plot canvas { cursor: crosshair; touch-action: pan-y; }
 .price-ohlc-plot canvas.picking-level { touch-action: none; outline: 1px dashed var(--blue); }
@@ -565,6 +568,67 @@ dialog::backdrop { background: #11223c75; }
 .signals-screen main { gap: 12px; padding: 14px; }
 .signals-screen main > * { flex: none; }
 .signals-screen .page-header { margin: 0 0 2px; }
+.comparison-screen main { --plot-compare-0: #50bde9; --plot-compare-1: #f5b567; --plot-compare-2: #c7a9ff;
+  --plot-compare-3: #7bca99; --plot-compare-4: #f38fac; --plot-compare-5: #a3c95f; --plot-compare-6: #f1d45f;
+  --plot-compare-7: #ff8269; --plot-compare-8: #81a5fa; --plot-compare-9: #64c9bc; gap: 12px; padding: 14px; }
+:root:not([data-theme="dark"]) .comparison-screen main { --plot-compare-0: #187ba5; --plot-compare-1: #98520a;
+  --plot-compare-2: #7250ab; --plot-compare-3: #327c4a; --plot-compare-4: #ac4068; --plot-compare-5: #587508;
+  --plot-compare-6: #826600; --plot-compare-7: #a94432; --plot-compare-8: #3b58a2; --plot-compare-9: #167a72; }
+.comparison-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.comparison-heading h1 { margin: 0; font-size: 22px; }
+.comparison-status { font-size: 12px; color: var(--muted); }
+.comparison-layout { display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 12px; align-items: start; }
+.comparison-selection { position: sticky; top: 0; max-height: calc(100dvh - 115px); overflow: auto; padding: 11px; min-width: 0; }
+.comparison-selection fieldset { padding: 0; border: 0; margin: 0 0 12px; min-width: 0; }
+.comparison-selection fieldset:last-child { margin-bottom: 0; }
+.comparison-selection legend { font-weight: 650; margin-bottom: 5px; padding: 0; }
+.comparison-strategies legend { font-size: 11px; color: var(--muted); }
+.comparison-selection label { display: flex; align-items: center; min-height: 28px; padding: 2px 4px; gap: 7px; cursor: pointer; font-size: 12px; }
+.comparison-selection label:hover { background: var(--row-hover); border-radius: 4px; }
+.comparison-selection input { accent-color: var(--focus); }
+.comparison-markets .legend-line { width: 12px; flex: none; }
+.comparison-clear { margin-bottom: 12px; }
+.comparison-workspace { display: grid; min-width: 0; gap: 12px; }
+.comparison-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 13px; padding: 10px; }
+.comparison-controls label:not(.check) { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
+.comparison-controls select, .comparison-controls input:not([type="checkbox"]) { min-height: 29px; padding: 4px 7px; font-size: 12px; }
+.comparison-controls input[type="number"] { width: 94px; }
+.comparison-cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); }
+.comparison-cards:empty { display: none; }
+.comparison-card { min-width: 0; overflow: hidden; }
+.comparison-card .panel-head { padding: 11px 13px; }
+.comparison-card .panel-head p { font-size: 12px; }
+.comparison-card .chart-shell { height: clamp(215px, 30vh, 340px); margin: 4px 9px 0; }
+.comparison-overlay .chart-shell { height: clamp(240px, 37vh, 420px); }
+.comparison-overlay-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 6px 10px; max-height: 145px; overflow: auto; padding: 0 13px 8px; }
+.comparison-overlay-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px;
+  padding: 4px 7px; border: 1px solid var(--line); border-radius: 4px; font-size: 12px; }
+.comparison-overlay-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.comparison-overlay-row input { accent-color: var(--focus); }
+.comparison-overlay-row select { min-height: 26px; max-width: 145px; padding: 3px 6px; font-size: 11px; }
+.comparison-legend { padding: 5px 13px 8px; gap: 5px 9px; }
+.comparison-legend button { font-size: 11px; }
+.comparison-legend button[aria-pressed="false"] { opacity: .66; }
+.comparison-readings { max-height: 155px; border-top: 1px solid var(--line); }
+.comparison-readings th, .comparison-readings td { height: 27px; padding: 4px 12px; font-size: 12px; }
+.comparison-readings :is(th, td):not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+.comparison-readings i { display: inline-block; margin-right: 6px; vertical-align: middle; }
+.legend-line.compare-0 { border-color: var(--plot-compare-0); }
+.legend-line.compare-1 { border-color: var(--plot-compare-1); }
+.legend-line.compare-2 { border-color: var(--plot-compare-2); }
+.legend-line.compare-3 { border-color: var(--plot-compare-3); }
+.legend-line.compare-4 { border-color: var(--plot-compare-4); }
+.legend-line.compare-5 { border-color: var(--plot-compare-5); }
+.legend-line.compare-6 { border-color: var(--plot-compare-6); }
+.legend-line.compare-7 { border-color: var(--plot-compare-7); }
+.legend-line.compare-8 { border-color: var(--plot-compare-8); }
+.legend-line.compare-9 { border-color: var(--plot-compare-9); }
+@media (max-width: 760px) {
+  .comparison-layout { grid-template-columns: minmax(0, 1fr); }
+  .comparison-selection { position: static; max-height: 240px; }
+  .comparison-markets, .comparison-strategies { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+}
 .signals-context { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .signals-context > div { display: grid; align-content: start; gap: 5px; padding: 12px; }
 .signals-context > div + div { border-left: 1px solid var(--line); }

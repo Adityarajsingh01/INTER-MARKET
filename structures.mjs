@@ -5,7 +5,7 @@ import {
 } from './curve-engine.mjs';
 
 const labels = { SR3: 'SR3 · SOFR', I: 'Euribor', SO3: 'SONIA', intermarket: 'Custom markets' };
-const presets = [
+export const structurePresets = [
   ['3MS vs 12MS (4:1)', ['spread', 3, 4], ['spread', 12, -1]],
   ['3MS vs 6MS', ['spread', 3, 1], ['spread', 6, -1]],
   ['3MS vs 6MF', ['spread', 3, 1], ['fly', 6, -1]],
@@ -51,7 +51,7 @@ function formula(structure) {
   }).join(' ');
 }
 
-function readStructures() {
+export function readStructures() {
   try {
     const stored = JSON.parse(localStorage.getItem(storageKey) ?? '[]');
     return Array.isArray(stored) ? stored : [];
@@ -59,6 +59,7 @@ function readStructures() {
 }
 
 export function mountStructures(main, book, getFeed) {
+  const presets = structurePresets;
   let custom = readStructures();
   let selected, editing, delivery, request, result, boardRows = [];
   let lastFeed, referenceRequest, referenceKey, reference;

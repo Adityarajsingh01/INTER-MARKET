@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, product
 from uuid import uuid4
 
-from refresh_history import DEFAULT_ENV_FILE, ROOT, QuantHub
+from refresh_history import DEFAULT_ENV_FILE, ROOT, QuantHub, QuantHubAuthorizationError
 
 MARKETS = {"SR3": "SRA", "I": "ER", "SO3": "SON"}
 FAMILIES = {"spread": 2, "fly": 3}
@@ -92,6 +92,8 @@ class HourlyHistory:
     def __init__(self):
         self.client = None
         self.fetch_lock = threading.Lock()
+        self.auth_retry_at = 0
+        self.auth_warning = None
 
     def fetch(self, codes, start, end, interval="1H"):
         if self.client is None:
@@ -109,7 +111,7 @@ class HourlyHistory:
         }
         return self.cached_bars(f"{delivery}-{fixed_code or group}", codes, first, last)
 
-    def cached_bars(self, key, codes, first, last, interval="1H", *, shared=False):
+    def cached_bars(self, key, codes, first, last, interval="1H", *, shared=False, cache_only=False):
         start = utc_stamp(first)
         stop = utc_stamp(last)
         now = int(time.time())
@@ -131,14 +133,21 @@ class HourlyHistory:
             return cached, missing
 
         cached, missing = lookup()
-        if not missing:
+        if not missing or cache_only:
             return cached, None
         with self.fetch_lock:
             cached, missing = lookup()
             if not missing:
                 return cached, None
+            if time.monotonic() < self.auth_retry_at:
+                return cached, self.auth_warning
             try:
                 rows = self.fetch(missing, start, end, interval)
+            except QuantHubAuthorizationError as error:
+                self.client = None
+                self.auth_warning = str(error)
+                self.auth_retry_at = time.monotonic() + 30
+                return cached, self.auth_warning
             except RuntimeError as error:
                 return cached, str(error)
             bars = {code: {} for code in missing}
@@ -188,7 +197,7 @@ class HourlyHistory:
                     code = codes[delivery]
                     yield lower, upper, code, data.get(code, ()), error
 
-    def fixed_blocks(self, market, family, tenor, contract, start, end, interval="1H"):
+    def fixed_blocks(self, market, family, tenor, contract, start, end, interval="1H", *, cache_only=False):
         code = package_code(market, family, tenor, contract)
         # A package cannot trade after its last leg's delivery quarter has ended.
         expiry_limit = month_day(contract + (FAMILIES.get(family, 1) - 1) * tenor + 4)
@@ -197,7 +206,7 @@ class HourlyHistory:
             if last <= start:
                 continue
             key = f"fixed-{year}-{code}" if interval == "1H" else f"fixed-{interval}-{year}-{code}"
-            data, error = self.cached_bars(key, {code}, first, last, interval)
+            data, error = self.cached_bars(key, {code}, first, last, interval, cache_only=cache_only)
             yield first, last, code, data.get(code, ()), error
 
     def listed_blocks(self, market, family, tenor, start, end, generic):
@@ -206,12 +215,19 @@ class HourlyHistory:
             code = package_code(market, family, tenor, generic_delivery(delivery, generic))
             yield first, last, code, data.get(code, ()), error
 
-    def series(self, market, family, tenor, contract, start, end, generic=1, interval="1H"):
+    def series(self, market, family, tenor, contract, start, end, generic=1, interval="1H", preview=False, *, cache_only=False):
         candles = []
         missing = []
         warnings = set()
-        if contract is not None:
-            blocks = self.fixed_blocks(market, family, tenor, contract, start, end, interval)
+        if preview:
+            local = self.series(market, family, tenor, contract, start, end, generic, interval, cache_only=True)
+            if local["candles"]:
+                return local
+            code = package_code(market, family, tenor, contract)
+            data, error = self.cached_bars(f"preview-1D-{start}-{end}-{code}", {code}, start, end, interval)
+            blocks = [(start, end, code, data.get(code, ()), error)]
+        elif contract is not None:
+            blocks = self.fixed_blocks(market, family, tenor, contract, start, end, interval, cache_only=cache_only)
         elif generic not in GENERICS:
             blocks = self.extended_blocks(market, tenor, generic, start, end)
         else:
@@ -232,6 +248,14 @@ class HourlyHistory:
 
 def today_utc():
     return datetime.now(timezone.utc).date()
+
+
+def candle_preview(params, start, through, daily):
+    if "preview" not in params:
+        return False
+    if params["preview"] != ["1"] or not daily or (through - start).days >= 21:
+        raise ValueError("The daily candle preview supports up to 21 calendar days.")
+    return True
 
 
 def selection(params, catalogue):
@@ -264,7 +288,8 @@ def selection(params, catalogue):
     interval = require("interval") if "interval" in params else "1H"
     if interval not in {"1H", "1D"} or (interval == "1D" and contract is None):
         raise ValueError("Choose hourly candles or a fixed delivery for daily candles.")
-    return market, family, tenor, contract, start, through + timedelta(days=1), generic, interval
+    preview = candle_preview(params, start, through, interval == "1D" and contract is not None)
+    return market, family, tenor, contract, start, through + timedelta(days=1), generic, interval, preview
 
 
 if __name__ == "__main__":

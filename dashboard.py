@@ -332,6 +332,7 @@ FILES = {
     "/strategy-history.mjs": ("strategy-history.mjs", "text/javascript; charset=utf-8"),
     "/structures.mjs": ("structures.mjs", "text/javascript; charset=utf-8"),
     "/market-signals.mjs": ("market-signals.mjs", "text/javascript; charset=utf-8"),
+    "/intermarket-comparison.mjs": ("intermarket-comparison.mjs", "text/javascript; charset=utf-8"),
     "/catalog.json": ("catalog.json", "application/json; charset=utf-8"),
 }
 
@@ -391,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # The browser changed its selection while the cache filled.
         elif url.path in {"/api/structure-bars", "/api/structure-reference"}:
             try:
-                params = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
+                params = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
                 if url.path == "/api/structure-reference":
                     result = previous_closes(HOURLY, params)
                     status = 502 if result["warning"] and not any(result["closes"]) else 200

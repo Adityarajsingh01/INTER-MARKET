@@ -185,6 +185,7 @@ export function historicalPercentiles(book, today, window) {
   const closes = new Map();
   const samples = new Map();
   const strategySamples = new WeakMap();
+  const momentsBySample = new WeakMap();
   let latest = null;
   for (const record of book.listed.values()) {
     const dates = new Map((record.dailyCloses ?? []).filter(([day, value]) =>
@@ -226,8 +227,25 @@ export function historicalPercentiles(book, today, window) {
   function summarize(level, { rows, basis }) {
     const count = rows.length;
     const stats = percentileStats(level, rows);
+    if (!momentsBySample.has(rows)) {
+      let mean = 0, squaredDeviations = 0;
+      let index = 0;
+      for (const [, close] of rows) {
+        const delta = close - mean;
+        mean += delta / ++index;
+        squaredDeviations += delta * (close - mean);
+      }
+      momentsBySample.set(rows, {
+        mean: count ? mean : null,
+        standardDeviation: count >= 2 ? Math.sqrt(Math.max(0, squaredDeviations) / (count - 1)) : null,
+      });
+    }
+    const { mean, standardDeviation } = momentsBySample.get(rows);
+    const zScore = count >= minimumPercentileDays && standardDeviation > 1e-8 && Number.isFinite(level)
+      ? (level - mean) / standardDeviation : null;
     return {
       value: count >= minimumPercentileDays ? stats.value : null,
+      zScore, mean, standardDeviation,
       below: stats.below, tied: stats.tied,
       count, basis,
       first: count ? Math.min(...rows.map(([day]) => day)) : null,
