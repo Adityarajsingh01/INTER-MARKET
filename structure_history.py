@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import threading
 import time
 from datetime import date, timedelta
 
@@ -16,6 +17,9 @@ INTERVALS = {
 
 
 DAY_MS = 86_400_000
+PREVIEW_DAYS = 21
+WARM_BLOCK_DAYS = 90
+WARM_HISTORY_BATCH = 40
 
 
 def require(params, key):
@@ -69,6 +73,91 @@ def code_key(codes):
     return hashlib.sha256(",".join(sorted(codes)).encode()).hexdigest()[:24]
 
 
+def source_block_key(source, first, last):
+    return f"structure-{source}-{(last - first).days}-{first}"
+
+
+def warmup_codes(payload):
+    orders = json.loads(payload)
+    if not isinstance(orders, list) or not 1 <= len(orders) <= 1500:
+        raise ValueError("Choose the chart legs from Live Prices.")
+    today = today_utc()
+    codes = set()
+    for index in range(0, len(orders), 50):
+        _, batch = parse_legs(json.dumps([orders[index:index + 50]]), today)
+        codes.update(batch)
+    return codes
+
+
+class StructureWarmup:
+    """Warm shared hourly leg history once per dashboard session, newest data first."""
+
+    def __init__(self, history):
+        self.history = history
+        self.lock = threading.Lock()
+        self.codes = set()
+        self.completed = set()
+        self.running = False
+        self.warning = None
+        self.retry_at = 0
+        self.day = None
+        self.blocks = []
+
+    def submit(self, codes):
+        with self.lock:
+            today = today_utc()
+            if today != self.day and not self.running:
+                self.day = today
+                self.completed.clear()
+                end = today + timedelta(days=1)
+                first = FIRST_DAY + timedelta(days=(today - FIRST_DAY).days // WARM_BLOCK_DAYS * WARM_BLOCK_DAYS)
+                self.blocks = [(end - timedelta(days=PREVIEW_DAYS), end, 24)]
+                self.blocks.extend((date.fromordinal(index), date.fromordinal(index + WARM_BLOCK_DAYS), WARM_HISTORY_BATCH)
+                                   for index in range(first.toordinal(), FIRST_DAY.toordinal() - 1, -WARM_BLOCK_DAYS))
+            self.codes.update(codes)
+            if not self.running and len(self.completed) < len(self.codes) * len(self.blocks) and time.monotonic() >= self.retry_at:
+                self.running = True
+                self.warning = None
+                threading.Thread(target=self.run, daemon=True, name="structure-history-warmup").start()
+            return self.status_locked()
+
+    def status_locked(self):
+        recent = self.blocks[0][:2] if self.blocks else None
+        return {"running": self.running, "legs": len(self.codes),
+                "recentReady": sum((first, last) == recent for first, last, _ in self.completed),
+                "blocksReady": len(self.completed), "blocksTotal": len(self.codes) * len(self.blocks),
+                "warning": self.warning}
+
+    def status(self):
+        with self.lock:
+            return self.status_locked()
+
+    def run(self):
+        while True:
+            with self.lock:
+                for first, last, size in self.blocks:
+                    pending = sorted(code for code in self.codes if (first, last, code) not in self.completed)[:size]
+                    if pending:
+                        break
+                else:
+                    self.running = False
+                    return
+            try:
+                _, warning = self.history.cached_bars(source_block_key("1H", first, last), set(pending),
+                                                      first, last, "1H", shared=True)
+            except (OSError, RuntimeError) as error:
+                warning = str(error)
+            with self.lock:
+                if warning:
+                    self.warning = warning
+                    self.retry_at = time.monotonic() + 120
+                    self.running = False
+                    return
+                self.completed.update((first, last, code) for code in pending)
+            # Release the fetch lock between batches so a chart click can get through.
+            time.sleep(.15)
+
+
 def weighted_path(weights, samples):
     shortest = min((samples[code] for code in weights), key=len)
     for stamp in shortest:
@@ -117,7 +206,7 @@ def calculate_block(history, first, last, duration, source, legs, codes, *, cach
     ordered = sorted(codes)
     # Bound each QuantHub response and reuse instrument blocks between strategies.
     for i in range(0, len(ordered), 8):
-        chunk, error = history.cached_bars(f"structure-{source}-{(last - first).days}-{first}", set(ordered[i:i + 8]),
+        chunk, error = history.cached_bars(source_block_key(source, first, last), set(ordered[i:i + 8]),
                                            first, last, source, shared=True, cache_only=cache_only)
         data.update(chunk)
         if error:
@@ -132,6 +221,9 @@ def calculate_block(history, first, last, duration, source, legs, codes, *, cach
 def structure_bars(history, interval, start, end, legs, codes, preview=False, *, cache_only=False):
     duration, source, chunk_size = INTERVALS[interval]
     if preview:
+        series, _ = calculate_block(history, start, end, duration, source, legs, codes, cache_only=True)
+        if any(series):
+            return {"series": series, "sample": source, "warnings": []}
         local = structure_bars(history, interval, start, end, legs, codes, cache_only=True)
         if any(local["series"]):
             return local

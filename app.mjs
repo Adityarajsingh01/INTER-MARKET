@@ -65,6 +65,7 @@ const priceFilters = { market: 'all', family: 'all', mode: 'percentile', horizon
 const lookbackOptions = percentileWindows.map(days => [days, days === 365 ? '1 year (365 days)' : `${days} days`]);
 let priceHistory;
 let rangeHistory;
+const structureWarmup = { nextCheck: 0, submittedAt: 0, plan: '', status: null };
 const rangeEntries = [];
 const rangeFilters = { alerts: false, group: 'all', alertGap: 0.25 };
 const rangeGroups = [['all', 'All products and strategies'], ['package', 'Spreads & flies'],
@@ -495,6 +496,7 @@ function priceBoardShell() {
         <h1>Live Prices</h1>
         <div class="price-timestamps">
           <button class="button small" type="button" id="range-jump">Range monitor</button>
+          <span id="structure-warmup-status" class="price-updated"></span>
           <span id="history-refreshed" class="price-updated"></span>
           <span id="price-updated" class="price-updated"></span>
         </div>
@@ -919,6 +921,50 @@ function priceMatrix(starts, groups, title, groupName, empty, mode, rowName = 'M
     ${bodies}</table></div>`;
 }
 
+function paintStructureWarmup() {
+  const label = document.querySelector('#structure-warmup-status');
+  const status = structureWarmup.status;
+  if (!label || !status?.legs) return;
+  label.textContent = status.warning ? 'Chart cache paused' : status.recentReady < status.legs ?
+    `Caching recent chart data · ${status.recentReady}/${status.legs} legs` : status.running ?
+      `Recent chart data cached · Backfill ${Math.floor(100 * status.blocksReady / status.blocksTotal)}%` : 'Chart history cached';
+  label.title = status.warning ?? '';
+}
+
+async function updateStructureWarmup(reader, dates) {
+  const now = Date.now();
+  if (now < structureWarmup.nextCheck || feed.state !== 'connected') return;
+  structureWarmup.nextCheck = now + 10_000;
+  const instruments = new Set();
+  const recipes = [...priceStructures, ...saved, ...Object.values(intermarketGroups).flatMap(groups =>
+    groups.flatMap(group => group.rows.map(row => row.strategy)))];
+  for (const strategy of recipes) {
+    const starts = strategyStarts(book, strategy, dates);
+    for (const { id } of strategySeries(strategy)) {
+      const row = strategyPriceRow(strategy, id, reader);
+      for (const start of starts) {
+        if (!row.hasChart(start)) continue;
+        const target = row.chart(start, '');
+        if (target.native) continue;
+        for (const [market, family, delivery, tenor] of target.legs) {
+          instruments.add(JSON.stringify([market, family, delivery, tenor, 1]));
+        }
+      }
+    }
+  }
+  const plan = `[${[...instruments].sort().join(',')}]`;
+  const submit = instruments.size > 0 && (plan !== structureWarmup.plan || now - structureWarmup.submittedAt >= 120_000);
+  try {
+    const response = await fetch('/api/structure-warmup', submit ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: plan,
+    } : { cache: 'no-store' });
+    if (!response.ok) return;
+    structureWarmup.status = await response.json();
+    if (submit) Object.assign(structureWarmup, { plan, submittedAt: now });
+    paintStructureWarmup();
+  } catch { /* The board and cached candles remain usable. */ }
+}
+
 function updatePriceBoard() {
   const today = londonDay();
   if (rangeHistory?.today !== today) {
@@ -1042,6 +1088,8 @@ function updatePriceBoard() {
     saved.length ? 'No saved strategies match this market.' : 'Strategies appear here when you save them.',
     priceFilters.mode));
   paintRangeMonitor();
+  paintStructureWarmup();
+  updateStructureWarmup(reader, dates);
   const updated = document.querySelector('#price-updated');
   updated.textContent = feed.received
     ? `Last VWAP update ${new Date(feed.received * 1000).toLocaleTimeString('en-GB', { timeZone: 'Europe/London' })} London`

@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from hourly_history import HourlyHistory, selection
 from live_session import LiveSession
-from structure_history import previous_closes, request_parameters, structure_bars
+from structure_history import StructureWarmup, previous_closes, request_parameters, structure_bars, warmup_codes
 from market_context import market_context
 
 ROOT = Path(__file__).resolve().parent
@@ -322,6 +322,7 @@ class Feed:
 
 FEED = Feed()
 HOURLY = HourlyHistory()
+STRUCTURE_WARMUP = StructureWarmup(HOURLY)
 FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
@@ -364,6 +365,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/api/feed":
             self.json_reply(FEED.snapshot())
+        elif url.path == "/api/structure-warmup":
+            self.json_reply(STRUCTURE_WARMUP.status())
         elif url.path == "/api/market-context":
             try:
                 params = parse_qs(url.query, max_num_fields=1)
@@ -424,6 +427,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply({"error": "Windows could not clear the saved live session. Try Disconnect again."}, 500)
             else:
                 self.json_reply({"ok": True})
+            return
+        if self.path == "/api/structure-warmup":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 64_000:
+                    raise ValueError("The chart selection is too large.")
+                codes = warmup_codes(self.rfile.read(size))
+            except (ValueError, OverflowError) as error:
+                self.json_reply({"error": str(error)}, 400)
+                return
+            self.json_reply(STRUCTURE_WARMUP.submit(codes), 202)
             return
         if self.path != "/api/connect":
             self.json_reply({"error": "Page unavailable."}, 404)
