@@ -184,6 +184,33 @@ def previous_closes(history, params):
     return {"closes": closes, "warning": warning}
 
 
+def structure_daily_closes(history, params):
+    today = today_utc()
+    first = date.fromisoformat(require(params, "from"))
+    through = date.fromisoformat(require(params, "through"))
+    if not FIRST_DAY <= first <= through <= today:
+        raise ValueError("Choose a date range from January 2021 through today (UTC).")
+    legs, codes = parse_legs(require(params, "legs"), today)
+    end = min(today, through + timedelta(days=1))
+    lower, upper = utc_stamp(first) * 1000, utc_stamp(end) * 1000
+    paths = [[] for _ in legs]
+    warnings = set()
+    ordered = sorted(codes)
+    for year in range(first.year, (end - timedelta(days=1)).year + 1):
+        start, stop = date(year, 1, 1), date(year + 1, 1, 1)
+        samples = {}
+        for index in range(0, len(ordered), 24):
+            batch = set(ordered[index:index + 24])
+            bars, warning = history.cached_bars(f"structure-daily-close-v1-{year}", batch, start, stop, "1D", shared=True)
+            if warning:
+                warnings.add(warning)
+            for code in batch:
+                samples[code] = {bar[0] // DAY_MS: bar[4] for bar in bars.get(code, ()) if lower <= bar[0] < upper}
+        for points, weights in zip(paths, legs):
+            points.extend(sorted(weighted_path(weights, samples)))
+    return {"closes": paths, "warnings": sorted(warnings)}
+
+
 def candles(path, duration):
     bars = []
     for stamp, value in path:

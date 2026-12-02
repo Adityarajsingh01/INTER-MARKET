@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from hourly_history import HourlyHistory, selection
 from live_session import LiveSession
-from structure_history import StructureWarmup, previous_closes, request_parameters, structure_bars, warmup_codes
+from structure_history import StructureWarmup, previous_closes, request_parameters, structure_bars, structure_daily_closes, warmup_codes
 from market_context import market_context
 
 ROOT = Path(__file__).resolve().parent
@@ -393,12 +393,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(result, status)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass  # The browser changed its selection while the cache filled.
-        elif url.path in {"/api/structure-bars", "/api/structure-reference"}:
+        elif url.path in {"/api/structure-bars", "/api/structure-reference", "/api/structure-closes"}:
             try:
                 params = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
                 if url.path == "/api/structure-reference":
                     result = previous_closes(HOURLY, params)
                     status = 502 if result["warning"] and not any(result["closes"]) else 200
+                elif url.path == "/api/structure-closes":
+                    result = structure_daily_closes(HOURLY, params)
+                    status = 502 if result["warnings"] and not any(result["closes"]) else 200
                 else:
                     query = request_parameters(params)
                     result = structure_bars(HOURLY, *query)

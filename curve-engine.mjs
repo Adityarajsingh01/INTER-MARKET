@@ -181,6 +181,24 @@ function percentileStats(level, sample) {
 
 export const percentileRank = (level, sample) => percentileStats(level, sample).value;
 
+export function closeMoments(rows) {
+  let mean = 0, squaredDeviations = 0, count = 0;
+  for (const [, close] of rows) {
+    const delta = close - mean;
+    mean += delta / ++count;
+    squaredDeviations += delta * (close - mean);
+  }
+  return {
+    count, mean: count ? mean : null,
+    standardDeviation: count >= 2 ? Math.sqrt(Math.max(0, squaredDeviations) / (count - 1)) : null,
+  };
+}
+
+export function closeZScore(level, { count, mean, standardDeviation }) {
+  return count >= minimumPercentileDays && standardDeviation > 1e-8 && Number.isFinite(level)
+    ? (level - mean) / standardDeviation : null;
+}
+
 export function historicalPercentiles(book, today, window) {
   const closes = new Map();
   const samples = new Map();
@@ -227,22 +245,10 @@ export function historicalPercentiles(book, today, window) {
   function summarize(level, { rows, basis }) {
     const count = rows.length;
     const stats = percentileStats(level, rows);
-    if (!momentsBySample.has(rows)) {
-      let mean = 0, squaredDeviations = 0;
-      let index = 0;
-      for (const [, close] of rows) {
-        const delta = close - mean;
-        mean += delta / ++index;
-        squaredDeviations += delta * (close - mean);
-      }
-      momentsBySample.set(rows, {
-        mean: count ? mean : null,
-        standardDeviation: count >= 2 ? Math.sqrt(Math.max(0, squaredDeviations) / (count - 1)) : null,
-      });
-    }
-    const { mean, standardDeviation } = momentsBySample.get(rows);
-    const zScore = count >= minimumPercentileDays && standardDeviation > 1e-8 && Number.isFinite(level)
-      ? (level - mean) / standardDeviation : null;
+    if (!momentsBySample.has(rows)) momentsBySample.set(rows, closeMoments(rows));
+    const moments = momentsBySample.get(rows);
+    const { mean, standardDeviation } = moments;
+    const zScore = closeZScore(level, moments);
     return {
       value: count >= minimumPercentileDays ? stats.value : null,
       zScore, mean, standardDeviation,

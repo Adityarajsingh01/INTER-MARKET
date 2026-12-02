@@ -1,17 +1,18 @@
 import {
-  markets, tenors, buildBook, closingRanges, compareHistoricalClose, contractLabel, currentMonth, curveStarts, historicalCloseReader, historicalPercentiles, keyOf, liveBoardReader, londonDay,
+  markets, tenors, buildBook, closeMoments, closeZScore, closingRanges, compareHistoricalClose, contractLabel, currentMonth, curveStarts, historicalCloseReader, historicalPercentiles, keyOf, liveBoardReader, londonDay,
   marketReader, minimumPercentileDays, monthLabel, newScenario, outOfScaleOutright, percentileWindows, scenarioModel, scenarioMonths, strategySeries, strategyStarts,
   packageDeliveries, readStrategy, strategyLegArgs, strategyRangeWindows, strategyTenors, typeLabel,
 } from './curve-engine.mjs';
 import { formatValue, redrawCharts, showChart, sparkline } from './chart.mjs';
 import { mountHourly } from './hourly.mjs';
-import { createPriceOhlc, mountStrategyHistory } from './strategy-history.mjs';
-import { mountStructures, readStructures, structurePresets } from './structures.mjs';
+import { createPriceOhlcWorkspace, mountStrategyHistory } from './strategy-history.mjs';
+import { mountStructures, readStructures, structurePresets, structureStorageKey } from './structures.mjs';
 import { mountMarketSignals } from './market-signals.mjs';
-import { mountIntermarketComparison } from './intermarket-comparison.mjs';
+import { mountIntermarketComparison, mountUsdMatchedStructures } from './intermarket-comparison.mjs';
 
 const main = document.querySelector('#main');
-const titles = { vwap: 'VWAP Board', prices: 'Live Prices', compare: 'Intermarket Compare', hourly: 'Hourly History', curves: 'Curves', strategies: 'Strategies', structures: 'Structures', simulator: 'Simulator', signals: 'Market Signals' };
+const titles = { vwap: 'VWAP Board', prices: 'Live Prices', compare: 'Intermarket Compare', matched: 'USD-matched structures', hourly: 'Hourly History', curves: 'Curves', strategies: 'Strategies', structures: 'Structures', simulator: 'Simulator', signals: 'Market Signals' };
+const liveBoardScreens = ['prices', 'signals', 'compare', 'matched'];
 const descriptions = {
   vwap: 'Compare listed futures, calendar spreads, and butterflies across the three rates markets.',
   prices: 'Watch live spreads, flies, and saved strategies across quarterly deliveries.',
@@ -28,30 +29,52 @@ const intermarketPairs = [
 const intermarketCurveSeries = intermarketPairs.map(([left, right, label], index) => ({
   id: markets[index].id, left, right, label,
 }));
-const intermarketGroups = Object.fromEntries(['spread', 'fly'].map(family => [family, [3, 6, 12].map(tenor => ({
-  family, tenor, label: typeLabel(family, tenor),
-  rows: intermarketPairs.map(([left, right, label]) => ({
-    id: `${left}-${right}`, left, right, label,
-    strategy: { legs: [
-      { market: left, family, tenor, offset: 0, weight: 1 },
-      { market: right, family, tenor, offset: 0, weight: -1 },
-    ] },
-  })),
-}))]));
+const doubleFlyTerms = tenor => [['fly', tenor, 1], ['fly', tenor, -1, tenor / 3]];
+const doubleFlyRange = (start, tenor) => [0, 1, 2, 3].map(offset => monthLabel(start + offset * tenor)).join(' – ');
+const pairedStrategies = new WeakMap();
+function intermarketRows(strategy) {
+  if (!pairedStrategies.has(strategy)) {
+    pairedStrategies.set(strategy, intermarketPairs.map(([left, right, label]) => ({
+      id: `${left}-${right}`, left, right, label,
+      strategy: { legs: strategy.legs.flatMap(leg => [
+        { ...leg, market: leg.market === 'same' ? left : leg.market, weight: Number(leg.weight) },
+        { ...leg, market: leg.market === 'same' ? right : leg.market, weight: -Number(leg.weight) },
+      ]) },
+    })));
+  }
+  return pairedStrategies.get(strategy);
+}
+
+const sameMarketTerms = terms => terms.map(([family, tenor, weight, offset = 0]) => ({ market: 'same', family, tenor, weight, offset }));
+function intermarketGroup(key, label, describe, terms) {
+  return { key, label, describe, rows: intermarketRows({ legs: sameMarketTerms(terms) }) };
+}
+const intermarketTenors = [3, 6, 12];
+const intermarketGroups = Object.fromEntries(['spread', 'fly'].map(family => [family, intermarketTenors.map(tenor =>
+  intermarketGroup([tenor], typeLabel(family, tenor), start => range(start, family, tenor), [[family, tenor, 1]]),
+)]));
+intermarketGroups.fly.push(...intermarketTenors.map(tenor => intermarketGroup([tenor, 'double-fly'], `${tenor}M double fly`,
+  start => doubleFlyRange(start, tenor), doubleFlyTerms(tenor))));
 const allMarketOptions = [['all', 'All markets'], ...markets.map(m => [m.id, marketName[m.id]])];
-const doubleFlyTenors = [3, 6, 9, 12];
+const doubleFlyStructures = [3, 6, 9, 12].map(tenor => {
+  const name = `${tenor}M double fly`;
+  return { id: name, name, tenor, legs: sameMarketTerms(doubleFlyTerms(tenor)) };
+});
 const priceStructures = [
   ['3MS vs 12MS (4:1) · Q−1', ['spread', 3, 4], ['spread', 12, -1, -1]],
   ['3MS vs 6MS · Q+1', ['spread', 3, 1], ['spread', 6, -1, 1]],
   ['3MS vs 12MS (3:1) · Q−1', ['spread', 3, 3], ['spread', 12, -1, -1]],
   ['6MF vs 12MF (2:1) · Same Q', ['fly', 6, 2], ['fly', 12, -1, 0]],
+  ['3MS vs 3MF (1:3) · Q+1', ['spread', 3, 1], ['fly', 3, -3, 1]],
   ['3MS vs 6MF · Q+1', ['spread', 3, 1], ['fly', 6, -1, 1]],
   ['6MS vs 12MS · Q+2', ['spread', 6, 1], ['spread', 12, -1, 2]],
-  ['6MS vs 12MF · Q+1', ['spread', 6, 1], ['fly', 12, -1, 1]],
-  ...doubleFlyTenors.map(tenor => [`${tenor}M double fly`, ['fly', tenor, 1], ['fly', tenor, -1, tenor / 3]]),
+  ['6MS vs 12MF · Q+2', ['spread', 6, 1], ['fly', 12, -1, 2]],
+  ['6M fly − 2 × 3M fly · Same Q', ['fly', 6, 1], ['fly', 3, -2]],
+  ['3 × 3M double fly (Q+1) − 3M fly', ['fly', 3, -1],
+    ...doubleFlyTerms(3).map(([family, tenor, weight, offset = 0]) => [family, tenor, weight * 3, offset + 1])],
 ].map(([name, ...terms]) => ({
   id: name, name,
-  legs: terms.map(([family, tenor, weight, offset = 0]) => ({ market: 'same', family, tenor, weight, offset })),
+  legs: sameMarketTerms(terms),
 }));
 const productOptions = periods => [
   ['out/0', 'Outright'],
@@ -67,9 +90,19 @@ let priceHistory;
 let rangeHistory;
 const structureWarmup = { nextCheck: 0, submittedAt: 0, plan: '', status: null };
 const rangeEntries = [];
-const rangeFilters = { alerts: false, group: 'all', alertGap: 0.25 };
+const rangeFilters = { alerts: false, group: 'all', alertGap: 0.25, sigma: false };
+const sigmaAlertThreshold = 2.5;
 const rangeGroups = [['all', 'All products and strategies'], ['package', 'Spreads & flies'],
-  ['spread', 'Intermarket spreads'], ['fly', 'Intermarket flies'], ['quarterly-structure', 'Quarterly structures'], ['saved', 'Saved strategies']];
+  ['spread', 'Intermarket spreads'], ['fly', 'Intermarket flies'], ['quarterly-structure', 'Quarterly structures'],
+  ['quarterly-difference', 'Intermarket quarterly structures']];
+const priceBoardSections = [
+  ['package', 'price-packages', 'Spreads & flies', 'price-board-wide'],
+  ['quarterly-structure', 'price-structures', 'Quarterly structures', 'price-board-wide'],
+  ['spread', 'price-intermarket-spread', 'Intermarket spread differences', ''],
+  ['fly', 'price-intermarket-fly', 'Intermarket fly differences', ''],
+  ['quarterly-difference', 'price-structure-differences', 'Intermarket quarterly structure differences', 'price-board-structure-differences'],
+];
+let customPriceStructures = [];
 const historicalDateFormat = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric',
 });
@@ -100,8 +133,7 @@ const presets = {
     { family: 'spread', tenor: 6, market: 'SR3', weight: 1, offset: 0 },
     { family: 'spread', tenor: 6, market: 'SO3', weight: -1, offset: 0 },
   ] },
-  ...Object.fromEntries(doubleFlyTenors.map(tenor => [`double-fly-${tenor}`,
-    priceStructures.find(structure => structure.name === `${tenor}M double fly`)])),
+  ...Object.fromEntries(doubleFlyStructures.map(strategy => [`double-fly-${strategy.tenor}`, strategy])),
 };
 const readStored = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
@@ -113,20 +145,27 @@ const themeKey = 'intermarket-theme-v1';
 const priceLookbackKey = 'intermarket-price-lookback-v1';
 const priceAlertGapKey = 'intermarket-price-alert-gap-v1';
 const rangeAlertGapKey = 'intermarket-range-alert-gap-v1';
+const sigmaAlertsKey = 'intermarket-sigma-alerts-v1';
 const priceHighlightsKey = 'intermarket-price-highlights-v1';
 const savedHighlights = readStored(priceHighlightsKey, {});
-const priceHighlights = { price: savedHighlights.price !== false, range: savedHighlights.range !== false };
+const priceHighlights = {
+  price: savedHighlights.price !== false,
+  range: savedHighlights.range !== false,
+  rangeSections: Object.fromEntries(priceBoardSections.map(([group]) => [group, savedHighlights.rangeSections?.[group] !== false])),
+};
 const savedLookback = Number(readStored(priceLookbackKey, 30));
 if (percentileWindows.includes(savedLookback)) priceFilters.lookback = String(savedLookback);
 const savedAlertGap = readStored(priceAlertGapKey, priceFilters.alertGap);
 if (Number.isFinite(savedAlertGap) && savedAlertGap >= 0) priceFilters.alertGap = savedAlertGap;
 const savedRangeAlertGap = readStored(rangeAlertGapKey, rangeFilters.alertGap);
 if (Number.isFinite(savedRangeAlertGap) && savedRangeAlertGap >= 0) rangeFilters.alertGap = savedRangeAlertGap;
+rangeFilters.sigma = readStored(sigmaAlertsKey, false) === true;
 const themeButton = document.querySelector('#theme-toggle');
 let saved = readStored(strategyKey, []);
 let draft = { ...structuredClone(presets.fly), preset: 'fly', id: null };
 const visiblePercentiles = new Map();
 const visibleOhlc = new Map();
+const vwapFlashes = new WeakMap();
 const visiblePriceCurves = new Map();
 let openPercentile;
 let openPriceCurve;
@@ -155,6 +194,7 @@ let strategyHistory;
 let structuresScreen;
 let signalsScreen;
 let comparisonScreen;
+let matchedScreen;
 let priceOhlc;
 
 function applyTheme(value) {
@@ -341,17 +381,24 @@ function updateHeatRows(currentTable, nextTable) {
   const currentGroups = [...currentTable.tBodies], nextGroups = [...nextTable.tBodies];
   if (currentGroups.some((body, index) => body.rows.length !== nextGroups[index].rows.length ||
       [...body.rows].some((row, i) => row.cells.length !== nextGroups[index].rows[i].cells.length))) return false;
+  const flashEnabled = feed.state === 'connected' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
   currentGroups.forEach((body, groupIndex) => [...body.rows].forEach((row, rowIndex) => {
     const freshRow = nextGroups[groupIndex].rows[rowIndex];
     [...row.cells].forEach((cell, index) => {
       const fresh = freshRow.cells[index];
       if (cell.outerHTML === fresh.outerHTML) return;
       const original = [...cell.children], updated = [...fresh.children];
+      const oldKey = original[0]?.dataset.ohlcKey ?? cell.dataset.vwapKey;
+      const newKey = updated[0]?.dataset.ohlcKey ?? fresh.dataset.vwapKey;
+      const before = cell.dataset.liveVwap, after = fresh.dataset.liveVwap;
+      const changed = flashEnabled && oldKey && oldKey === newKey && before && after && before !== after;
       // Keep interactive price buttons mounted while the live quotes change.
       if (!original[0]?.dataset.ohlcKey || original.length !== updated.length || original.some((button, i) =>
         button.tagName !== updated[i].tagName || button.dataset.ohlcKey !== updated[i].dataset.ohlcKey ||
         button.dataset.rankKey !== updated[i].dataset.rankKey)) {
-        cell.replaceWith(fresh.cloneNode(true));
+        const replacement = fresh.cloneNode(true);
+        cell.replaceWith(replacement);
+        if (changed) flashVwap(replacement);
         return;
       }
       syncAttributes(cell, fresh);
@@ -359,9 +406,16 @@ function updateHeatRows(currentTable, nextTable) {
         syncAttributes(button, updated[i]);
         if (button.textContent !== updated[i].textContent) button.textContent = updated[i].textContent;
       });
+      if (changed) flashVwap(cell);
     });
   }));
   return true;
+}
+
+function flashVwap(cell) {
+  vwapFlashes.get(cell)?.cancel();
+  vwapFlashes.set(cell, cell.animate([{ backgroundColor: 'var(--vwap-flash-color)' }, {}],
+    { duration: 420, easing: 'ease-out' }));
 }
 
 function paintScrollableTable(id, markup) {
@@ -495,6 +549,11 @@ function priceBoardShell() {
       <div class="price-board-heading">
         <h1>Live Prices</h1>
         <div class="price-timestamps">
+          <div id="price-chart-controls" class="control-group" hidden>
+            <output aria-live="polite"></output>
+            <button type="button" class="button small" data-tile-charts>Tile charts</button>
+            <button type="button" class="button small" data-show-charts>Hide charts</button>
+          </div>
           <button class="button small" type="button" id="range-jump">Range monitor</button>
           <span id="structure-warmup-status" class="price-updated"></span>
           <span id="history-refreshed" class="price-updated"></span>
@@ -526,23 +585,17 @@ function priceBoardShell() {
       <p id="feed-notice" class="notice" hidden></p>
     </div>
     <div class="price-board-grid">
-      <section class="panel price-board-panel price-board-wide">
-        <div class="panel-head"><h2>Spreads &amp; flies</h2></div>
-        <div class="price-panel-table" id="price-packages"></div>
-      </section>
-      <section class="panel price-board-panel price-board-wide">
-        <div class="panel-head"><h2>Quarterly structures</h2></div>
-        <div class="price-panel-table" id="price-structures"></div>
-      </section>
-      ${[['spread', 'Intermarket spread differences'], ['fly', 'Intermarket fly differences']].map(([family, title]) => `
-        <section class="panel price-board-panel">
-          <div class="panel-head"><h2>${title}</h2></div>
-          <div class="price-panel-table" id="price-intermarket-${family}"></div>
+      ${priceBoardSections.map(([group, id, title, classes]) => `
+        <section class="panel price-board-panel ${classes}">
+          <div class="panel-head price-panel-heading"><h2>${escape(title)}</h2>
+            <div class="price-panel-actions">
+              ${group === 'quarterly-structure' ? '<a href="#strategies" class="button small">Manage strategies</a>' : ''}
+              <button type="button" class="button small range-section-toggle" data-range-highlight="${group}"
+                aria-label="Range high / low for ${escape(title)}">Range <span aria-hidden="true"></span></button>
+            </div>
+          </div>
+          <div class="price-panel-table" id="${id}"></div>
         </section>`).join('')}
-      <section class="panel price-board-panel price-board-saved">
-        <div class="panel-head"><h2>Saved strategies</h2><a href="#strategies" class="button small">Manage strategies</a></div>
-        <div class="price-panel-table" id="price-strategies"></div>
-      </section>
     </div>
     <footer class="price-board-footer">
       <div class="price-key price-actions-key"><span>Names open curves · Prices open OHLC</span>
@@ -569,10 +622,26 @@ function priceBoardShell() {
             <input id="range-alert-gap" type="number" min="0" step="0.01" value="${rangeFilters.alertGap}" required>
           </label>
           <label class="check"><input id="range-alerts-only" type="checkbox"${checked(rangeFilters.alerts)}>Alerts only</label>
+          <label class="check"><input id="range-sigma-alerts" type="checkbox"${checked(rangeFilters.sigma)}>2.5σ alerts</label>
+          <span class="range-sigma-status" id="range-sigma-status" hidden></span>
         </div>
       </div>
       <div id="price-ranges"></div>
     </section>`;
+  const sectionSwitches = main.querySelectorAll('[data-range-highlight]');
+  function updateRangeSwitches() {
+    for (const button of sectionSwitches) {
+      const enabled = priceHighlights.rangeSections[button.dataset.rangeHighlight];
+      button.closest('section').toggleAttribute('data-hide-range-highlights', !enabled);
+      button.disabled = !priceHighlights.range;
+      button.setAttribute('aria-pressed', enabled && priceHighlights.range);
+      button.querySelector('span').textContent = enabled && priceHighlights.range ? 'on' : 'off';
+    }
+  }
+  function saveHighlights() {
+    try { localStorage.setItem(priceHighlightsKey, JSON.stringify(priceHighlights)); }
+    catch { /* The setting still applies to the open tab. */ }
+  }
   for (const button of main.querySelectorAll('[data-alert-highlight]')) {
     const kind = button.dataset.alertHighlight;
     const setHighlight = () => {
@@ -580,15 +649,22 @@ function priceBoardShell() {
       main.toggleAttribute(`data-show-${kind}-highlights`, enabled);
       button.setAttribute('aria-pressed', enabled);
       button.querySelector('small').textContent = enabled ? 'On' : 'Off';
+      if (kind === 'range') updateRangeSwitches();
     };
     setHighlight();
     button.addEventListener('click', () => {
       priceHighlights[kind] = !priceHighlights[kind];
       setHighlight();
-      try { localStorage.setItem(priceHighlightsKey, JSON.stringify(priceHighlights)); }
-      catch { /* The setting still applies to the open tab. */ }
+      saveHighlights();
     });
   }
+  for (const button of sectionSwitches) button.addEventListener('click', () => {
+    const group = button.dataset.rangeHighlight;
+    priceHighlights.rangeSections[group] = !priceHighlights.rangeSections[group];
+    updateRangeSwitches();
+    saveHighlights();
+    paintRangeMonitor();
+  });
   main.querySelector('#range-jump').addEventListener('click', () => {
     const heading = main.querySelector('#range-heading');
     heading.focus({ preventScroll: true });
@@ -605,6 +681,8 @@ function heatCell(point, mode, inspection) {
   if (!Number.isFinite(point?.value)) return `<td class="heat-value value-empty${flag}"
     title="${escape(tooltipTitle)}">${ohlcPrice('—', inspection)}</td>`;
   const levelText = formatValue(point.value, 'bp');
+  const vwapAttributes = feed.state === 'connected' ? ` data-live-vwap="${levelText}"${inspection.chart ? '' :
+    ` data-vwap-key="${escape(JSON.stringify(inspection.key))}"`}` : '';
   if (mode === 'percentile' || mode === 'zscore') {
     const rank = point.percentile;
     const useZScore = mode === 'zscore';
@@ -616,7 +694,7 @@ function heatCell(point, mode, inspection) {
     const level = `${point.source} ${levelText} bp`;
     const tooltip = `${tooltipTitle}\n${level}\n${rankDetails(rank, mode)}`;
     return `<td class="heat-value heat-paired as-num ${direction} ${direction ? strength : ''}${flag}"
-      title="${escape(tooltip)}" aria-label="${escape(tooltip)}">
+      title="${escape(tooltip)}" aria-label="${escape(tooltip)}"${vwapAttributes}>
       ${ohlcPrice(levelText, inspection, point.value)}
       ${percentileButton(point, inspection, `heat-rank${score === null ? ' value-empty' : ''}`, mode)}
     </td>`;
@@ -631,7 +709,7 @@ function heatCell(point, mode, inspection) {
     : 'Export settlement unavailable';
   const tooltip = `${tooltipTitle}\n${point.source} ${levelText} bp\n${details}`;
   return `<td class="heat-value as-num ${direction ? `${direction} ${strength}` : ''} ${text === '—' ? 'value-empty' : ''}${flag}"
-    title="${escape(tooltip)}"${inspection.match || inspection.rangeAlert ? ` aria-label="${escape(tooltip)}"` : ''}>${ohlcPrice(text, inspection, point.value)}</td>`;
+    title="${escape(tooltip)}"${inspection.match || inspection.rangeAlert ? ` aria-label="${escape(tooltip)}"` : ''}${vwapAttributes}>${ohlcPrice(text, inspection, point.value)}</td>`;
 }
 
 function ohlcSelector(key) {
@@ -646,15 +724,35 @@ function ohlcPrice(text, inspection, livePrice) {
     aria-label="${escape(`Open OHLC chart for ${inspection.label}${text === '—' ? '' : `, ${text} bp`}`)}">${text}</button>`;
 }
 
+function outrightChartLegs(orders) {
+  const combined = new Map();
+  for (const [market, family, delivery, tenor, weight] of orders) {
+    const months = packageDeliveries(family, delivery, tenor);
+    const weights = family === 'out' ? [1] : family === 'spread' ? [1, -1] : [1, -2, 1];
+    months.forEach((month, index) => {
+      const key = keyOf(market, 'out', month);
+      const net = (combined.get(key)?.[4] ?? 0) + weight * weights[index];
+      combined.set(key, [market, 'out', month, 0, net]);
+    });
+  }
+  return [...combined.values()].filter(order => order[4] !== 0);
+}
+
 function ohlcTarget(label, orders, reader, preferListed = false) {
   const legs = orders.flatMap(order => {
-    const [market, family, delivery, tenor, weight] = order;
+    const [market, family, delivery, tenor] = order;
     const listed = book.listed.has(keyOf(market, family, delivery, tenor));
     if (family === 'out' || (listed && (preferListed || reader(market, family, delivery, tenor)?.source !== 'Implied'))) return [order];
-    const multipliers = family === 'spread' ? [1, -1] : [1, -2, 1];
-    return packageDeliveries(family, delivery, tenor).map((month, i) => [market, 'out', month, 0, weight * multipliers[i]]);
+    return outrightChartLegs([order]);
   });
-  return { label, legs, native: legs.length === 1 ? legs[0] : null };
+  const outrights = outrightChartLegs(orders);
+  return { label, legs, native: legs.length === 1 ? legs[0] : null, outrights };
+}
+
+function outrightCloseRows(legs) {
+  if (!legs.length) return [];
+  const strategy = { legs: legs.map(([market, family, delivery, tenor, weight]) => ({ market, family, delivery, tenor, weight })) };
+  return rangeHistory.history.strategyRows(strategy, 'intermarket', 0, () => null);
 }
 
 function rankedPoint(point, history, rankFor) {
@@ -704,16 +802,40 @@ function rangeBoundary(price, range, gap) {
 }
 
 function paintRangeMonitor() {
-  const alerts = rangeEntries.filter(entry => entry.extremes.some(Boolean)).length;
+  const window = Number(priceFilters.lookback);
+  let sigmaCount = 0, alerts = 0;
+  const readings = rangeEntries.map(entry => {
+    let zScore = null;
+    const { closes } = entry.inspection;
+    if (rangeFilters.sigma && feed.state === 'connected' && Number.isFinite(entry.price) && closes?.length) {
+      if (!rangeHistory.sigma.has(closes)) rangeHistory.sigma.set(closes, new Map());
+      const byWindow = rangeHistory.sigma.get(closes);
+      if (!byWindow.has(window)) {
+        byWindow.set(window, closeMoments(closes.filter(([day]) => day >= rangeHistory.today - window)));
+      }
+      zScore = closeZScore(entry.price, byWindow.get(window));
+    }
+    const sigmaAlert = Number.isFinite(zScore) && Math.abs(zScore) > sigmaAlertThreshold;
+    const alert = sigmaAlert || entry.extremes.some(Boolean);
+    if (sigmaAlert && (rangeFilters.group === 'all' || entry.group === rangeFilters.group)) sigmaCount++;
+    if (alert) alerts++;
+    return { ...entry, zScore, sigmaAlert, alert };
+  });
+  const status = main.querySelector('#range-sigma-status');
+  status.hidden = !rangeFilters.sigma;
+  const statusText = `${sigmaCount} beyond ±${sigmaAlertThreshold}σ · ${window}D`;
+  if (status.textContent !== statusText) status.textContent = statusText;
   const jump = main.querySelector('#range-jump');
   const jumpLabel = alerts ? `Range monitor · ${alerts} alerts` : 'Range monitor';
   if (jump.textContent !== jumpLabel) jump.textContent = jumpLabel;
-  const rows = rangeEntries.filter(entry =>
-    (rangeFilters.group === 'all' || entry.group === rangeFilters.group) && (!rangeFilters.alerts || entry.extremes.some(Boolean)),
-  ).map(({ name, market, start, price, inspection, extremes }) => `<tr>
+  const rows = readings.filter(entry =>
+    (rangeFilters.group === 'all' || entry.group === rangeFilters.group) && (!rangeFilters.alerts || entry.alert),
+  ).map(({ group, name, market, start, price, inspection, extremes, zScore, sigmaAlert }) => `<tr${priceHighlights.rangeSections[group] === false ? ' data-hide-range-highlights' : ''}>
     <th scope="row">${escape(name)}</th><td>${escape(market)}</td><td>${monthLabel(start)}</td>
     <td class="number-cell as-num${inspection.rangeAlert ? ' heat-range-alert' : ''}"
       title="${escape(inspection.rangeAlert)}">${ohlcPrice(formatValue(price, 'bp'), inspection, price)}</td>
+    ${rangeFilters.sigma ? `<td class="number-cell as-num range-sigma-reading${sigmaAlert ? ' range-sigma-extreme' : ''}">
+      ${zScoreLabel(zScore)}${sigmaAlert ? '<span class="range-sigma-tag">Alert</span>' : ''}</td>` : ''}
     ${inspection.ranges.map(({ low, high, count }, index) => {
       const extreme = extremes[index];
       return `<td class="number-cell as-num" title="${count} daily observations">
@@ -724,10 +846,11 @@ function paintRangeMonitor() {
   paintScrollableTable('price-ranges', rows ? `<div class="table-scroll range-table-scroll" tabindex="0" role="region" aria-label="Scroll strategy ranges">
     <table aria-label="Strategy high and low ranges"><thead><tr><th scope="col">Product / Strategy</th><th scope="col">Market</th>
       <th scope="col">Delivery</th><th scope="col" class="number-cell">Live</th>
+      ${rangeFilters.sigma ? `<th scope="col" class="number-cell range-sigma-reading">${window}D z-score</th>` : ''}
       ${strategyRangeWindows.map(days => `<th scope="col" class="number-cell">${days}D low / high</th>`).join('')}
     </tr></thead><tbody>${rows}</tbody></table></div>
     <div class="table-foot"><span>Alerts require at least ${minimumPercentileDays} closes in the window</span><span>Low / high in bp</span></div>`
-    : `<p class="empty">${rangeFilters.alerts ? 'No range alerts for this selection.' : 'No products or strategies match these filters.'}</p>`);
+    : `<p class="empty">${rangeFilters.alerts ? 'No alerts for this selection.' : 'No products or strategies match these filters.'}</p>`);
 }
 
 const zScoreLabel = score => score === null ? '—' : `${formatValue(score, 'bp', true)}σ`;
@@ -908,7 +1031,7 @@ function priceMatrix(starts, groups, title, groupName, empty, mode, rowName = 'M
         context: group.detail && group.detail !== group.label ? `${label} · ${group.detail}` : label,
       };
       if (ranges) rangeEntries.push({
-        group: group.key[0] === 'difference' ? group.key[1] : group.kind === 'strategy' ? group.key[0] : 'package',
+        group: group.rangeGroup ?? (group.key[0] === 'difference' ? group.key[1] : group.kind === 'strategy' ? group.key[0] : 'package'),
         name: group.curve.label ?? group.label, market: row.marketPair ?? marketName[row.id] ?? 'Intermarket',
         start, price: point?.value, inspection, extremes,
       });
@@ -931,12 +1054,36 @@ function paintStructureWarmup() {
   label.title = status.warning ?? '';
 }
 
+function priceDifferenceCurve(label, describe, rows, reader, available) {
+  return {
+    label: `${label} · Intermarket differences`,
+    series: intermarketCurveSeries,
+    liveReader: reader,
+    read: (id, start, quotes = reader) => !available || available.has(start)
+      ? readStrategy(rows[markets.findIndex(market => market.id === id)].strategy, 'intermarket', start, quotes) : null,
+    describe,
+  };
+}
+
+function priceDifferenceGroup({ key, label, describe, rows, available, detail }, marketIds, reader, history) {
+  return {
+    key, kind: 'strategy', label, detail,
+    curve: priceDifferenceCurve(label, describe, rows, reader, available),
+    rows: rows.filter(({ left, right }) => marketIds.includes(left) || marketIds.includes(right))
+      .map(({ id, label: marketPair, strategy }) => ({
+        ...strategyPriceRow(strategy, 'intermarket', reader, history, available),
+        id, marketPair,
+        label: start => `${label} · ${marketPair} · ${describe(start)}`,
+      })),
+  };
+}
+
 async function updateStructureWarmup(reader, dates) {
   const now = Date.now();
   if (now < structureWarmup.nextCheck || feed.state !== 'connected') return;
   structureWarmup.nextCheck = now + 10_000;
   const instruments = new Set();
-  const recipes = [...priceStructures, ...saved, ...Object.values(intermarketGroups).flatMap(groups =>
+  const recipes = [...priceStructures, ...doubleFlyStructures, ...saved, ...customPriceStructures, ...Object.values(intermarketGroups).flatMap(groups =>
     groups.flatMap(group => group.rows.map(row => row.strategy)))];
   for (const strategy of recipes) {
     const starts = strategyStarts(book, strategy, dates);
@@ -946,7 +1093,7 @@ async function updateStructureWarmup(reader, dates) {
         if (!row.hasChart(start)) continue;
         const target = row.chart(start, '');
         if (target.native) continue;
-        for (const [market, family, delivery, tenor] of target.legs) {
+        for (const [market, family, delivery, tenor] of [...target.legs, ...target.outrights]) {
           instruments.add(JSON.stringify([market, family, delivery, tenor, 1]));
         }
       }
@@ -968,7 +1115,7 @@ async function updateStructureWarmup(reader, dates) {
 function updatePriceBoard() {
   const today = londonDay();
   if (rangeHistory?.today !== today) {
-    rangeHistory = { today, history: historicalPercentiles(book, today, strategyRangeWindows.at(-1)), ranges: new WeakMap() };
+    rangeHistory = { today, history: historicalPercentiles(book, today, strategyRangeWindows.at(-1)), ranges: new WeakMap(), sigma: new WeakMap() };
   }
   rangeEntries.length = 0;
   visiblePercentiles.clear();
@@ -1022,18 +1169,51 @@ function updatePriceBoard() {
       label: start => `${marketName[id]} · ${typeLabel(family, tenor)} · ${range(start, family, tenor)}`,
     })),
   })));
-  const strategies = saved.flatMap(strategy => {
-    const available = new Set(strategyStarts(book, strategy, dates));
-    const rows = strategySeries(strategy).filter(({ id }) =>
-      marketIds.includes(id) || (id === 'intermarket' && strategy.legs.some(leg => marketIds.includes(leg.market))),
-    ).map(({ id }) => strategyPriceRow(strategy, id, reader, history, available));
+  if (families.includes('fly')) {
+    for (const strategy of doubleFlyStructures) {
+      const describe = start => doubleFlyRange(start, strategy.tenor);
+      const detail = formulaFor(strategy);
+      const comparison = priceDifferenceCurve(strategy.name, describe, intermarketRows(strategy), reader);
+      packages.push({
+        key: ['quarterly-structure', strategy.id], kind: 'strategy', label: strategy.name, detail,
+        matchPrices: true, rangeGroup: 'package',
+        curve: { series: markets, liveReader: reader, comparison, describe,
+          read: (id, start, quotes = reader) => readStrategy(strategy, id, start, quotes) },
+        rows: marketIds.map(id => ({ ...strategyPriceRow(strategy, id, reader, history),
+          label: start => `${strategy.name} · ${marketName[id]} · ${describe(start)}` })),
+      });
+    }
+  }
+  const quarterly = [
+    ...priceStructures.map(strategy => ({ strategy, group: 'quarterly-structure' })),
+    ...saved.map(strategy => ({ strategy, group: 'saved' })),
+    ...customPriceStructures.map(strategy => ({ strategy, group: 'custom-structure' })),
+  ];
+  const quarterlyDifferences = [];
+  const structures = quarterly.flatMap(({ strategy, group }) => {
+    const available = group === 'quarterly-structure' ? null : new Set(strategyStarts(book, strategy, dates));
+    const series = strategySeries(strategy);
+    const rows = series.filter(({ id }) => marketIds.includes(id) ||
+      (id === 'intermarket' && strategy.legs.some(leg => marketIds.includes(leg.market))))
+      .map(({ id }) => strategyPriceRow(strategy, id, reader, history, available));
     if (!rows.length) return [];
-    for (const start of available) deliveries.add(start);
+    for (const start of available ?? []) deliveries.add(start);
+    const detail = formulaFor(strategy);
+    let comparison;
+    if (series.length > 1) {
+      const difference = priceDifferenceGroup({
+        key: ['difference', 'quarterly-difference', group, strategy.id], label: strategy.name, detail,
+        describe: monthLabel, rows: intermarketRows(strategy), available,
+      }, marketIds, reader, history);
+      quarterlyDifferences.push(difference);
+      comparison = difference.curve;
+    }
     return [{
-      key: ['saved', strategy.id], kind: 'strategy', label: strategy.name, detail: formulaFor(strategy), rows, matchPrices: true,
+      key: [group, strategy.id], kind: 'strategy', label: strategy.name, detail, rows, matchPrices: true,
+      rangeGroup: 'quarterly-structure',
       curve: {
-        series: strategySeries(strategy), liveReader: reader,
-        read: (id, start, quotes = reader) => available.has(start) ? readStrategy(strategy, id, start, quotes) : null,
+        series, liveReader: reader, comparison,
+        read: (id, start, quotes = reader) => !available || available.has(start) ? readStrategy(strategy, id, start, quotes) : null,
       },
     }];
   });
@@ -1042,51 +1222,15 @@ function updatePriceBoard() {
   paintScrollableTable('price-packages', priceMatrix(starts, packages, 'Live spread and fly prices', 'Package',
     'No upcoming quarterly deliveries.', priceFilters.mode));
   for (const [family, groups] of Object.entries(intermarketGroups)) {
-    const differences = groups.map(({ tenor, label, rows }) => ({
-      key: ['difference', family, tenor], kind: 'strategy', label,
-      curve: {
-        label: `${label} · Intermarket differences`,
-        series: intermarketCurveSeries,
-        liveReader: reader,
-        read: (id, start, quotes = reader) => readStrategy(rows[markets.findIndex(market => market.id === id)].strategy, 'intermarket', start, quotes),
-        describe: start => range(start, family, tenor),
-      },
-      rows: rows.filter(({ left, right }) => marketIds.includes(left) || marketIds.includes(right))
-        .map(({ id, left, right, label: marketPair, strategy }) => ({
-          id, marketPair,
-          label: start => `${label} · ${marketPair} · ${range(start, family, tenor)}`,
-          hasChart: start => [left, right].every(market => book.startsByType.get(keyOf(market, family, 0, tenor))?.has(start)),
-          chart: (start, title) => ohlcTarget(title, [[left, family, start, tenor, 1], [right, family, start, tenor, -1]], reader),
-          historyRows: (sample, start) => sample.strategyRows(strategy, 'intermarket', start, reader),
-          read: start => strategyBoardPoint(strategy, 'intermarket', start, reader, history),
-        })),
-    }));
+    const differences = groups.map(group => priceDifferenceGroup({ ...group, key: ['difference', family, ...group.key] },
+      marketIds, reader, history));
     paintScrollableTable(`price-intermarket-${family}`, priceMatrix(starts, differences, `Live intermarket ${family} differences`,
       'Package', 'No upcoming quarterly deliveries.', priceFilters.mode, 'Market pair'));
   }
-  const structures = priceStructures.map(strategy => {
-    const read = (id, start, quotes = reader) => readStrategy(strategy, id, start, quotes);
-    const comparison = {
-      series: intermarketCurveSeries,
-      read(id, start, quotes = reader) {
-        const { left, right } = intermarketCurveSeries.find(pair => pair.id === id);
-        const first = read(left, start, quotes), second = read(right, start, quotes);
-        if (!first || !second) return null;
-        return { value: first.value - second.value, source: first.source === second.source ? first.source : 'Mixed inputs' };
-      },
-    };
-    return {
-      key: ['quarterly-structure', strategy.id], kind: 'strategy', label: strategy.name, detail: formulaFor(strategy),
-      matchPrices: true,
-      curve: { series: markets, liveReader: reader, read, comparison },
-      rows: marketIds.map(id => strategyPriceRow(strategy, id, reader, history)),
-    };
-  });
   paintScrollableTable('price-structures', priceMatrix(starts, structures, 'Live quarterly structures', 'Structure',
     'No upcoming quarterly deliveries.', priceFilters.mode));
-  paintScrollableTable('price-strategies', priceMatrix(starts, strategies, 'Live saved strategy prices', 'Strategy',
-    saved.length ? 'No saved strategies match this market.' : 'Strategies appear here when you save them.',
-    priceFilters.mode));
+  paintScrollableTable('price-structure-differences', priceMatrix(starts, quarterlyDifferences, 'Live intermarket quarterly structure differences',
+    'Structure', 'No upcoming quarterly deliveries.', priceFilters.mode, 'Market pair'));
   paintRangeMonitor();
   paintStructureWarmup();
   updateStructureWarmup(reader, dates);
@@ -1296,6 +1440,7 @@ function updateOpenPercentile() {
     openPercentile.comparisons = paintPercentileHistory(rank, kind, observations);
     openPercentile.chartData = {
       label: `Daily closes and live price over ${lookback} calendar days`,
+      sigmaBasis: 'daily closes in the selected lookback',
       starts: chronological.map(([day]) => day),
       series: [{ id: 'SR3', label: 'Daily close', points: chronological.map(([, value]) => ({ value })) }],
       unit: 'bp', describe: historicalDate, tickLabel: historicalTick,
@@ -1500,8 +1645,8 @@ function comparisonGroups() {
     ['Outrights', packages('out', [0])],
     ['Spreads', packages('spread', strategyTenors)],
     ['Flies', packages('fly', strategyTenors)],
-    ['Double flies', named(priceStructures.slice(-doubleFlyTenors.length), 'quarterly')],
-    ['Quarterly structures', named(priceStructures.slice(0, -doubleFlyTenors.length), 'quarterly')],
+    ['Double flies', named(doubleFlyStructures, 'quarterly')],
+    ['Quarterly structures', named(priceStructures, 'quarterly')],
     ['Structure presets', named(structurePresets, 'preset')],
     ['Custom structures', named(readStructures(), 'structure')],
     ['Saved strategies', named(saved, 'saved')],
@@ -1509,7 +1654,8 @@ function comparisonGroups() {
 }
 
 function showScreen() {
-  priceOhlc?.close();
+  priceOhlc?.dispose();
+  priceOhlc = undefined;
   if (priceCurveDialog.open) priceCurveDialog.close();
   hourlyScreen?.dispose();
   hourlyScreen = undefined;
@@ -1520,9 +1666,10 @@ function showScreen() {
   signalsScreen?.dispose();
   signalsScreen = undefined;
   comparisonScreen = undefined;
+  matchedScreen = undefined;
   const route = location.hash.slice(1);
   screen = Object.hasOwn(titles, route) ? route : 'vwap';
-  document.body.classList.toggle('price-board-screen', ['prices', 'signals', 'compare'].includes(screen));
+  document.body.classList.toggle('price-board-screen', liveBoardScreens.includes(screen));
   document.body.classList.toggle('signals-screen', screen === 'signals');
   document.body.classList.toggle('comparison-screen', screen === 'compare');
   document.querySelector('#breadcrumb').textContent = titles[screen];
@@ -1531,13 +1678,19 @@ function showScreen() {
     else link.removeAttribute('aria-current');
   });
   if (!book) return;
-  if (screen === 'prices') priceBoardShell();
+  if (screen === 'prices') {
+    customPriceStructures = readStructures();
+    priceBoardShell();
+  }
   else if (screen === 'hourly') hourlyScreen = mountHourly(main, book, marketName, () => feed);
   else if (screen === 'strategies') strategyShell();
   else if (screen === 'structures') structuresScreen = mountStructures(main, book, () => feed);
-  else if (screen === 'signals') signalsScreen = mountMarketSignals(main, () => book, () => feed, priceStructures, () => saved);
+  else if (screen === 'signals') signalsScreen = mountMarketSignals(main, () => book, () => feed, [...priceStructures, ...doubleFlyStructures], () => saved);
   else if (screen === 'compare') comparisonScreen = mountIntermarketComparison(main, {
     getBook: () => book, getFeed: () => feed, getGroups: comparisonGroups, formulaFor,
+  });
+  else if (screen === 'matched') matchedScreen = mountUsdMatchedStructures(main, {
+    getBook: () => book, getFeed: () => feed, pairs: intermarketPairs,
   });
   else if (screen === 'simulator') simulatorShell();
   else marketShell();
@@ -1549,6 +1702,7 @@ function updateScreen() {
   if (screen === 'prices') updatePriceBoard();
   else if (screen === 'signals') signalsScreen?.update();
   else if (screen === 'compare') comparisonScreen?.update();
+  else if (screen === 'matched') matchedScreen?.update();
   else if (screen === 'strategies') updateStrategy();
   else if (screen === 'simulator') updateSimulator();
   else updateMarket();
@@ -1575,11 +1729,13 @@ main.addEventListener('click', event => {
     const key = target.dataset.ohlcKey;
     const entry = visibleOhlc.get(key);
     if (entry) {
-      priceOhlc ??= createPriceOhlc();
+      priceOhlc ??= createPriceOhlcWorkspace(main.querySelector('#price-chart-controls'));
       const priceHost = target.closest('.price-panel-table, #price-ranges');
-      priceOhlc.open(entry.makeTarget(), () => target.isConnected ? target.focus({ preventScroll: true })
+      const chart = entry.makeTarget();
+      priceOhlc.open(chart, () => target.isConnected ? target.focus({ preventScroll: true })
         : priceHost?.querySelector(ohlcSelector(key))?.focus({ preventScroll: true }), key,
-        () => feed.state === 'connected' ? visibleOhlc.get(key)?.livePrice : undefined, entry.ranges, entry.closes);
+        () => feed.state === 'connected' ? visibleOhlc.get(key)?.livePrice : undefined, entry.ranges, entry.closes,
+        () => outrightCloseRows(chart.outrights));
     }
     return;
   }
@@ -1688,9 +1844,14 @@ function savePriceAlertGap(field) {
 
 main.addEventListener('change', event => {
   const field = event.target;
-  if (field.id === 'range-group' || field.id === 'range-alerts-only') {
+  if (field.id === 'range-group' || field.id === 'range-alerts-only' || field.id === 'range-sigma-alerts') {
     if (field.id === 'range-group') rangeFilters.group = field.value;
-    else rangeFilters.alerts = field.checked;
+    else if (field.id === 'range-alerts-only') rangeFilters.alerts = field.checked;
+    else {
+      rangeFilters.sigma = field.checked;
+      try { localStorage.setItem(sigmaAlertsKey, JSON.stringify(rangeFilters.sigma)); }
+      catch { /* The alert still applies to the open tab. */ }
+    }
     paintRangeMonitor();
     return;
   }
@@ -1819,7 +1980,7 @@ async function refreshFeed() {
     const selectSource = document.querySelector('#data-source');
     if (selectSource) selectSource.value = 'live';
   }
-  if ((source === 'live' || ['prices', 'signals', 'compare'].includes(screen)) && (switched || old.received !== feed.received || old.state !== feed.state ||
+  if ((source === 'live' || liveBoardScreens.includes(screen)) && (switched || old.received !== feed.received || old.state !== feed.state ||
     old.failedBatches !== feed.failedBatches || Object.keys(old.quotes).length !== Object.keys(feed.quotes).length)) updateScreen();
   hourlyScreen?.updateCurrent();
   structuresScreen?.update();
@@ -1885,12 +2046,12 @@ async function loadCatalogue() {
 }
 
 async function checkPublishedHistory() {
-  const viewing = () => ['prices', 'signals', 'compare'].includes(screen) || (screen === 'strategies' && source === 'live');
+  const viewing = () => liveBoardScreens.includes(screen) || (screen === 'strategies' && source === 'live');
   if (!viewing() || document.hidden || historyCheckRunning) return;
   historyCheckRunning = true;
   try {
     const updated = await loadCatalogue();
-    if (viewing() && (updated || screen === 'compare' || ((screen === 'strategies' || ['percentile', 'zscore'].includes(priceFilters.mode))
+    if (viewing() && (updated || ['compare', 'matched'].includes(screen) || ((screen === 'strategies' || ['percentile', 'zscore'].includes(priceFilters.mode))
       && priceHistory?.today !== londonDay()))) updateScreen();
   } catch {
     // Keep the published history visible while the local server is unavailable.
@@ -1909,6 +2070,13 @@ document.addEventListener('visibilitychange', checkPublishedHistory);
 window.addEventListener('storage', event => {
   if (event.key === themeKey) {
     applyTheme(readStored(themeKey, 'dark'));
+    return;
+  }
+  if (event.key === structureStorageKey) {
+    customPriceStructures = readStructures();
+    if (!book) return;
+    if (screen === 'prices') updatePriceBoard();
+    if (screen === 'compare') comparisonScreen?.update();
     return;
   }
   if (event.key !== strategyKey) return;

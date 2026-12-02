@@ -192,6 +192,7 @@ export function mountMarketSignals(main, getBook, getFeed, structures, getSaved)
       ? `${gold} · Last 5-minute change ${unit(lastMove, 'USD')}${impulse} · UTC` : `${gold} · Awaiting QuantHub candles`;
     showChart(find('signal-gold-chart'), {
       label: 'COMEX gold five-minute closes', axisTitle: 'USD per troy ounce', unit: 'price',
+      sigmaBasis: 'five-minute closes',
       starts: intraday.map(row => row[0] + 300_000), describe: stamp => `${clockLabel(stamp)} UTC`, tickLabel: clockLabel,
       empty: 'No gold candles loaded.',
       series: [{ id: 'SO3', label: gold, points: intraday.map(row => ({ value: row[1] })) }],
@@ -297,7 +298,7 @@ export function mountMarketSignals(main, getBook, getFeed, structures, getSaved)
       return scale && Number.isFinite(value) ? { value: value / scale } : null;
     });
     const labels = [lead.selectedOptions[0]?.textContent ?? 'Leader', follow.selectedOptions[0]?.textContent ?? 'Follower'];
-    showChart(find('signal-chart'), { label: 'Standardized daily moves', axisTitle: 'Standard deviations (σ)', unit: 'bp',
+    showChart(find('signal-chart'), { label: 'Standardized daily moves', axisTitle: 'Standard deviations (σ)', unit: 'bp', sigmaBasis: 'daily moves',
       starts: days.slice(startIndex), describe: date, tickLabel: date, empty: 'Not enough aligned history for this selection.',
       series: [{ id: 'SR3', label: `${labels[0]}${shift ? ` · shifted +${shift} sessions` : ''}`, points: standardized(leadMoves, leadScale, shift) },
         { id: 'SO3', label: labels[1], points: standardized(followMoves, followScale) }],

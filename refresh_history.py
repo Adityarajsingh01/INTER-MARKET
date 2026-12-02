@@ -178,14 +178,17 @@ def record_failure(started_at):
                 raise
 
 
-def refresh_closes(env_file):
+def refresh_closes(env_file, *, full=False):
     source = CATALOGUE.read_bytes()
     catalogue = json.loads(source)
     ids = [row["id"] for row in catalogue]
     if len(set(ids)) != len(ids):
         raise RuntimeError("The catalogue contains duplicate instrument IDs.")
-    end = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    start = end - timedelta(days=LOOKBACK_DAYS + 2)
+    end = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = end - timedelta(days=LOOKBACK_DAYS + 2)
+    cutoff_day, end_day = int(cutoff.timestamp()) // 86400, int(end.timestamp()) // 86400
+    latest = max((day for row in catalogue for day, _ in row.get("dailyCloses", []) if day < end_day), default=cutoff_day)
+    start = cutoff if full else max(cutoff, datetime.fromtimestamp((latest - 7) * 86400, timezone.utc))
     client = QuantHub(env_file, ohlc_spacing=3.5)
     results = {}
     LOG.info("Refreshing QuantHub daily closes for %d instrument IDs.", len(ids))
@@ -202,20 +205,23 @@ def refresh_closes(env_file):
         raise RuntimeError("QuantHub returned no mapped traded closes for the catalogue.")
     refreshed_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     for record in catalogue:
-        record.pop("dailyCloses", None)
         record.pop("historyRefreshedAt", None)
         record.pop("historyRefreshFailedAt", None)
-        if record["id"] in results:
-            record["dailyCloses"] = sorted(results[record["id"]].items())
+        closes = {} if full else {day: value for day, value in record.get("dailyCloses", []) if cutoff_day <= day < end_day}
+        closes.update(results.get(record["id"], {}))
+        if closes:
+            record["dailyCloses"] = sorted(closes.items())
             record["historyRefreshedAt"] = refreshed_at
+        else:
+            record.pop("dailyCloses", None)
     publish(catalogue, source)
     LOG.info("Loaded %s daily closes across %d instruments.", f"{sum(map(len, results.values())):,}", len(results))
 
 
-def refresh(env_file):
+def refresh(env_file, *, full=False):
     started_at = datetime.now(timezone.utc)
     try:
-        refresh_closes(env_file)
+        refresh_closes(env_file, full=full)
     except Exception:
         try:
             record_failure(started_at)
@@ -228,6 +234,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Existing local QuantHub configuration")
     parser.add_argument("--log-file", type=Path, help="Write refresh status to a rotating local log")
+    parser.add_argument("--full", action="store_true", help="Reload all history instead of updating recent closes")
     options = parser.parse_args()
     handler = (RotatingFileHandler(options.log_file, maxBytes=100_000, backupCount=1, encoding="utf-8")
                if options.log_file else logging.StreamHandler())
@@ -235,7 +242,7 @@ if __name__ == "__main__":
     LOG.addHandler(handler)
     LOG.setLevel(logging.INFO)
     try:
-        refresh(options.env_file)
+        refresh(options.env_file, full=options.full)
     except Exception as error:
         LOG.error("Refresh failed. %s", error)
         raise SystemExit(1) from None

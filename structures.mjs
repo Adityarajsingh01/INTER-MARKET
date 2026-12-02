@@ -1,4 +1,4 @@
-import { canvasContext, clamp, formatValue, showChart, tickStep } from './chart.mjs';
+import { candleSigma, canvasContext, clamp, drawSigma, formatValue, mountSigmaToggle, showChart, sigmaBounds, tickStep } from './chart.mjs';
 import {
   contractLabel, curveStarts, historicalPercentiles, keyOf, liveBoardReader, londonDay, marketReader, markets, monthLabel,
   percentileWindows, readStrategy, strategyLegArgs, strategyStarts, typeLabel,
@@ -19,7 +19,7 @@ export const structurePresets = [
   { market: 'same', family, tenor, weight, offset, delivery: null }
 )) }));
 
-const storageKey = 'intermarket-structures-v1';
+export const structureStorageKey = 'intermarket-structures-v1';
 const marketOptions = markets.map(({ id }) => [id, labels[id]]);
 const products = [['out/0', 'Outright'], ...['spread', 'fly'].flatMap(family =>
   [3, 6, 12, 24].map(tenor => [`${family}/${tenor}`, typeLabel(family, tenor)]))];
@@ -53,7 +53,7 @@ function formula(structure) {
 
 export function readStructures() {
   try {
-    const stored = JSON.parse(localStorage.getItem(storageKey) ?? '[]');
+    const stored = JSON.parse(localStorage.getItem(structureStorageKey) ?? '[]');
     return Array.isArray(stored) ? stored : [];
   } catch { return []; }
 }
@@ -141,6 +141,8 @@ export function mountStructures(main, book, getFeed) {
   const candleSeries = main.querySelector('#structure-candle-series');
   const chartView = main.querySelector('#structure-chart-view');
   const canvas = candlePanel.querySelector('canvas');
+  const sigma = mountSigmaToggle(canvas.parentElement, drawCandles);
+  sigma.select.addEventListener('change', drawCandles);
   const candleReadout = candlePanel.querySelector('.structure-chart-readout');
   const earlier = main.querySelector('#structure-earlier');
   const resize = new ResizeObserver(drawCandles);
@@ -580,6 +582,17 @@ export function mountStructures(main, book, getFeed) {
     const palette = getComputedStyle(canvas);
     const color = name => palette.getPropertyValue('--' + name).trim();
     const muted = color('muted'), grid = color('plot-grid'), accent = color('plot-SR3');
+    const choices = overlay ? result?.ids ?? [] : [];
+    if (sigma.select.options.length !== choices.length || choices.some((id, index) => sigma.select.options[index].value !== id)) {
+      const selectedMarket = sigma.select.value;
+      sigma.select.replaceChildren(...choices.map(id => new Option(labels[id], id)));
+      sigma.select.value = choices.includes(selectedMarket) ? selectedMarket : choices[0] ?? '';
+    }
+    sigma.select.hidden = choices.length < 2;
+    const full = overlay ? result?.series[choices.indexOf(sigma.select.value)] ?? [] : currentBars();
+    const stats = candleSigma(full);
+    const bands = sigma.enabled ? stats : null;
+    sigma.update(stats, full.at(-1)?.[4], 'loaded candle closes');
     ctx.font = '12px "Segoe UI", sans-serif';
     ctx.fillStyle = muted;
     if (!bars.length) {
@@ -589,7 +602,7 @@ export function mountStructures(main, book, getFeed) {
       paintReadout();
       return;
     }
-    const left = 61, right = width - 15, bottom = height - 34, top = 16;
+    const left = 61, right = width - 15, bottom = height - 34, top = 26;
     if (right <= left) return;
     const stride = (right - left) / bars.length;
     plot = { left, right, stride };
@@ -607,9 +620,10 @@ export function mountStructures(main, book, getFeed) {
       }
     }
     const padding = Math.max((highest - lowest) * 0.09, 0.04);
-    const low = lowest - padding, high = highest + padding;
+    const [low, high] = sigmaBounds(lowest - padding, highest + padding, bands);
     const step = tickStep(high - low);
     const y = value => bottom - (value - low) / (high - low) * (bottom - top);
+    drawSigma(ctx, palette, { left, right, top, bottom, y }, bands, 'bp');
     const x = index => left + (index + 0.5) * stride;
     ctx.textAlign = 'right';
     for (let tick = Math.ceil(low / step); tick <= Math.floor(high / step); tick++) {
@@ -782,7 +796,7 @@ export function mountStructures(main, book, getFeed) {
     const entry = { ...editing, name, id: editing.id ?? crypto.randomUUID(),
       legs: editing.legs.map(leg => ({ ...leg, offset: Number(leg.offset), weight: Number(leg.weight) })) };
     const next = [...custom.filter(item => item.id !== entry.id), entry];
-    try { localStorage.setItem(storageKey, JSON.stringify(next)); }
+    try { localStorage.setItem(structureStorageKey, JSON.stringify(next)); }
     catch { message.textContent = 'Browser storage is unavailable.'; message.hidden = false; return; }
     custom = next;
     editor.hidden = true;

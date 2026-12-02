@@ -1,4 +1,8 @@
-import { historicalCloseReader, liveBoardReader, londonDay, markets, monthLabel, readStrategy, strategySeries, strategyStarts } from './curve-engine.mjs';
+import {
+  closeMoments, closeZScore, closingRanges, currentMonth, historicalCloseReader, historicalPercentiles, isQuarter,
+  liveBoardReader, londonDay, marketReader, markets, minimumPercentileDays, monthLabel, packageDeliveries,
+  packageValue, readStrategy, strategyRangeWindows, strategySeries, strategyStarts, typeLabel,
+} from './curve-engine.mjs';
 import { formatValue, showChart } from './chart.mjs';
 
 const dayMs = 86_400_000;
@@ -16,6 +20,189 @@ const marketPairs = markets.flatMap((left, index) => markets.slice(index + 1).ma
 }))).map((pair, index) => ({ ...pair, id: markets[index].id }));
 const marketChoices = markets.map(({ id, name }) => ({ key: id, id, label: name }));
 const fixedChoice = { key: 'intermarket', id: 'intermarket', label: 'Fixed intermarket' };
+const matchSettingsKey = 'intermarket-usd-match-v1';
+const matchProducts = [['spread', 3], ['spread', 6], ['fly', 3], ['fly', 6]];
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const signedUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' });
+const positiveNumber = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : null;
+
+export function matchPackageLots(leftBpv, rightBpv, maxLots, tolerance) {
+  if (!Number.isFinite(leftBpv) || leftBpv <= 0 || !Number.isFinite(rightBpv) || rightBpv <= 0) return null;
+  let closest = null;
+  for (let total = 2; total <= maxLots * 2; total += 1) {
+    let withinTolerance = null;
+    for (let left = Math.max(1, total - maxLots); left <= Math.min(maxLots, total - 1); left += 1) {
+      const right = total - left;
+      const leftUsd = leftBpv * left, rightUsd = rightBpv * right;
+      const residual = leftUsd - rightUsd;
+      const mismatch = Math.abs(residual) / (leftUsd / 2 + rightUsd / 2);
+      const match = { left, right, leftUsd, rightUsd, residual, mismatch };
+      if (!closest || mismatch < closest.mismatch - 1e-12) closest = match;
+      if (mismatch <= tolerance + 1e-12 && (!withinTolerance || mismatch < withinTolerance.mismatch)) withinTolerance = match;
+    }
+    if (withinTolerance) return { ...withinTolerance, withinTolerance: true };
+  }
+  return { ...closest, withinTolerance: false };
+}
+
+function buildMatchedRow(history, left, right, family, tenor, start, factor, today, window) {
+  const outrightBasis = { source: 'Implied' };
+  const rightCloses = new Map(history.packageRows(right, family, start, tenor, outrightBasis));
+  const rows = history.packageRows(left, family, start, tenor, outrightBasis).flatMap(([day, leftClose]) => {
+    const rightClose = rightCloses.get(day);
+    return Number.isFinite(rightClose) ? [[day, leftClose - factor * rightClose]] : [];
+  }).sort(([a], [b]) => a - b);
+  const latest = rows.at(-1);
+  const inWindow = rows.filter(([day]) => day >= today - window);
+  return {
+    family, tenor, deliveries: packageDeliveries(family, start, tenor), latest,
+    ranges: closingRanges(rows, today), liveMoments: closeMoments(inWindow),
+    closeMoments: closeMoments(latest && latest[0] >= today - window ? inWindow.slice(0, -1) : inWindow),
+  };
+}
+
+function legLots(family, lots) {
+  return (family === 'spread' ? [1, -1] : [1, -2, 1]).map(weight => {
+    const quantity = weight * lots;
+    return quantity > 0 ? `+${quantity}` : `−${Math.abs(quantity)}`;
+  }).join(' / ');
+}
+
+export function mountUsdMatchedStructures(main, { getBook, getFeed, pairs }) {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(matchSettingsKey) ?? '{}') ?? {}; }
+  catch { /* Use the defaults when saved settings are unavailable. */ }
+  main.innerHTML = `<div class="comparison-heading"><h1>USD-matched structures</h1></div>
+    <form class="toolbar usd-match-filters">
+      <label class="input-label">Start delivery <select name="delivery"></select></label>
+      <label class="input-label">Z-score lookback <select name="window">
+        ${strategyRangeWindows.map(days => option(days, `${days} days`)).join('')}
+      </select></label>
+      <label class="input-label">EUR/USD <input type="number" name="eur" min="0.000001" max="100" step="any" placeholder="USD per EUR"></label>
+      <label class="input-label">GBP/USD <input type="number" name="gbp" min="0.000001" max="100" step="any" placeholder="USD per GBP"></label>
+      <label class="input-label">Max lots per package side <input type="number" name="cap" min="1" max="50" step="1" required></label>
+      <label class="input-label">Match tolerance (%) <input type="number" name="tolerance" min="0" max="100" step="any" required></label>
+      <button class="button small" type="submit">Apply sizing</button>
+    </form>
+    <p class="usd-match-note">Enter your FX quotes to size whole lots. Signed quantities are buys (+) and sells (−) in contract order. For sized rows, the level and shared QuantHub close history use the same ratio, expressed in bp of the first package.</p>
+    <div class="usd-match-tables"></div>`;
+  const form = main.querySelector('form');
+  const tables = main.querySelector('.usd-match-tables');
+  const fields = form.elements;
+  const defaultWindow = 60;
+  fields.window.value = strategyRangeWindows.includes(saved.window) ? saved.window : defaultWindow;
+  fields.eur.value = positiveNumber(saved.eur) ?? '';
+  fields.gbp.value = positiveNumber(saved.gbp) ?? '';
+  fields.cap.value = Number.isInteger(saved.cap) && saved.cap >= 1 && saved.cap <= 50 ? saved.cap : 12;
+  fields.tolerance.value = Number.isFinite(saved.tolerance) && saved.tolerance >= 0 && saved.tolerance <= 100 ? saved.tolerance : 1;
+  let settings, book, today, history, historySelection, selectedRows, rendered;
+
+  function saveSizing() {
+    try { localStorage.setItem(matchSettingsKey, JSON.stringify(settings)); }
+    catch { /* Sizing still applies to the open tab. */ }
+    update();
+  }
+
+  function applySizing() {
+    settings = {
+      eur: positiveNumber(fields.eur.value), gbp: positiveNumber(fields.gbp.value),
+      cap: fields.cap.valueAsNumber, tolerance: fields.tolerance.valueAsNumber, window: Number(fields.window.value),
+    };
+    saveSizing();
+  }
+
+  function update() {
+    const catalog = getBook();
+    const date = londonDay();
+    if (book !== catalog || today !== date) {
+      book = catalog;
+      today = date;
+      history = historicalPercentiles(book, today, strategyRangeWindows.at(-1));
+      historySelection = undefined;
+      const starts = [...new Set(markets.flatMap(({ id }) => [...book.delivery.get(id)]))]
+        .filter(start => start >= currentMonth() && isQuarter(start) && pairs.some(([left, right]) =>
+          [left, right].every(id => packageDeliveries('spread', start, 3).every(delivery => book.delivery.get(id).has(delivery)))))
+        .sort((a, b) => a - b);
+      const complete = starts.find(start => markets.every(({ id }) =>
+        packageDeliveries('fly', start, 6).every(delivery => book.delivery.get(id).has(delivery))));
+      syncSelect(fields.delivery, starts.map(start => [start, monthLabel(start)]), complete ?? starts[0]);
+    }
+    if (fields.delivery.disabled) {
+      tables.innerHTML = '<p class="empty">No shared upcoming quarterly deliveries in the outright catalogue.</p>';
+      rendered = undefined;
+      return;
+    }
+    const start = Number(fields.delivery.value);
+    const selection = JSON.stringify([start, settings]);
+    if (selection !== historySelection) {
+      historySelection = selection;
+      const fx = { USD: 1, EUR: settings.eur, GBP: settings.gbp };
+      const bpv = Object.fromEntries(markets.map(({ id, currency }) => [id, fx[currency] ? fx[currency] * 25 : null]));
+      selectedRows = pairs.map(([left, right, label]) => {
+        const match = matchPackageLots(bpv[left], bpv[right], settings.cap, settings.tolerance / 100);
+        const factor = match ? match.rightUsd / match.leftUsd : 1;
+        return {
+          left, right, label, match, factor,
+          rows: matchProducts.map(([family, tenor]) => buildMatchedRow(history, left, right, family, tenor, start, factor, today, settings.window)),
+        };
+      });
+    }
+    const feed = getFeed();
+    const live = feed.state === 'connected' ? marketReader(book, 'live', feed.quotes, false) : null;
+    const markup = selectedRows.map(({ left, right, label, match, factor, rows }) => {
+      const leftName = markets.find(market => market.id === left).name;
+      const rightName = markets.find(market => market.id === right).name;
+      const basis = match
+        ? `${match.left}:${match.right} packages · ${usd.format(match.leftUsd)} vs ${usd.format(match.rightUsd)} per bp · ${(match.mismatch * 100).toFixed(2)}% mismatch${match.withinTolerance ? '' : ' · Above tolerance'}`
+        : '1:1 comparison in bp · Enter the required FX quotes for USD lot sizing';
+      return `<section class="panel">
+        <div class="panel-head wrap"><h2>${escape(label)}</h2><span class="usd-match-basis">${basis}</span></div>
+        <div class="table-scroll" tabindex="0" aria-label="${escape(label)} structures"><table class="usd-match-table" aria-label="${escape(label)} structures">
+          <thead><tr><th scope="col">Structure</th><th scope="col">Contracts</th><th scope="col">Level (bp)</th>
+          <th scope="col">${settings.window}D z-score</th>
+          ${strategyRangeWindows.map(days => `<th scope="col">${days}D low / high</th>`).join('')}
+          <th scope="col">Outright lots</th><th scope="col">Residual $/bp</th></tr></thead>
+          <tbody>${rows.map(row => {
+            const { family, tenor, deliveries, latest, ranges, liveMoments } = row;
+            const leftLive = live ? packageValue(family, deliveries.map(delivery => live(left, 'out', delivery)?.value)) : null;
+            const rightLive = live ? packageValue(family, deliveries.map(delivery => live(right, 'out', delivery)?.value)) : null;
+            const complete = Number.isFinite(leftLive) && Number.isFinite(rightLive);
+            const level = complete ? leftLive - factor * rightLive : latest?.[1];
+            const moments = complete ? liveMoments : row.closeMoments;
+            const score = closeZScore(level, moments);
+            const source = complete ? 'Live outright VWAP' : latest ? `Close · ${dateText(latest[0])}` : 'No shared marks';
+            const lots = match && [left, right].every(id => deliveries.every(delivery => book.delivery.get(id).has(delivery)))
+              ? `<span>${leftName} ${legLots(family, match.left)}</span><span>${rightName} ${legLots(family, -match.right)}</span>` : '—';
+            return `<tr><th scope="row">${typeLabel(family, tenor)}</th><td>${deliveries.map(monthLabel).join(' / ')}</td>
+              <td class="as-num">${formatValue(level, 'bp')}<small>${source}</small></td>
+              <td class="as-num" title="${moments.count} prior observations">${score === null ? '—' : `${formatValue(score, 'bp', true)}σ`}</td>
+              ${ranges.map(({ low, high, count }) => `<td class="as-num" title="${count} shared closes">${count >= minimumPercentileDays
+                ? `${formatValue(low, 'bp')} / ${formatValue(high, 'bp')}` : '—'}</td>`).join('')}
+              <td class="usd-match-lots as-num">${lots}</td>
+              <td class="as-num" title="First package minus second package USD value for a common 1 bp move">${match && lots !== '—' ? signedUsd.format(match.residual) : '—'}</td></tr>`;
+          }).join('')}</tbody>
+        </table></div></section>`;
+    }).join('');
+    if (markup !== rendered) {
+      const currentTables = [...tables.querySelectorAll('.table-scroll')];
+      const offsets = currentTables.map(table => table.scrollLeft);
+      const focused = currentTables.indexOf(document.activeElement);
+      tables.innerHTML = markup;
+      tables.querySelectorAll('.table-scroll').forEach((table, index) => { table.scrollLeft = offsets[index] ?? 0; });
+      if (focused >= 0) tables.querySelectorAll('.table-scroll')[focused]?.focus({ preventScroll: true });
+      rendered = markup;
+    }
+  }
+
+  form.addEventListener('submit', event => { event.preventDefault(); applySizing(); });
+  fields.delivery.addEventListener('change', update);
+  fields.window.addEventListener('change', () => {
+    settings.window = Number(fields.window.value);
+    saveSizing();
+  });
+  applySizing();
+  return { update };
+}
 
 function savedSelection() {
   try { return JSON.parse(localStorage.getItem(storageKey)) ?? {}; }

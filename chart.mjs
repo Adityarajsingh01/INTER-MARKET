@@ -1,4 +1,4 @@
-import { monthLabel } from './curve-engine.mjs';
+import { closeMoments, minimumPercentileDays, monthLabel } from './curve-engine.mjs';
 
 const charts = new WeakMap();
 export const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -23,6 +23,89 @@ export function formatValue(value, unit, plus = false) {
   const precision = unit === 'bp' ? 2 : 4;
   const number = rounded(value, precision);
   return `${plus && number > 0 ? '+' : ''}${number.toFixed(precision)}`;
+}
+
+export function sigmaMoments(values, minimum = minimumPercentileDays) {
+  const stats = closeMoments(values.filter(Number.isFinite).map(value => [0, value]));
+  return stats.count >= minimum && stats.standardDeviation > 1e-8 ? stats : null;
+}
+
+const candleStats = new WeakMap();
+export function candleSigma(bars) {
+  if (!candleStats.has(bars)) candleStats.set(bars, sigmaMoments(bars.map(bar => bar[4])));
+  return candleStats.get(bars);
+}
+
+export function sigmaLabel(price, stats) {
+  return stats && Number.isFinite(price) ? `${formatValue((price - stats.mean) / stats.standardDeviation, 'bp', true)}σ` : '';
+}
+
+export function sigmaBounds(low, high, stats) {
+  return stats ? [
+    Math.min(low, stats.mean - 2.1 * stats.standardDeviation),
+    Math.max(high, stats.mean + 2.1 * stats.standardDeviation),
+  ] : [low, high];
+}
+
+export function mountSigmaToggle(container, redraw, preference = { enabled: true }) {
+  const controls = document.createElement('div');
+  controls.className = 'chart-sigma-controls';
+  controls.innerHTML = '<select hidden aria-label="Sigma series"></select><output></output><button class="button small" type="button" aria-pressed="true">σ Bands</button>';
+  container.append(controls);
+  const button = controls.querySelector('button'), select = controls.querySelector('select'), output = controls.querySelector('output');
+  const control = {
+    get enabled() { return preference.enabled; },
+    select,
+    update(stats, price, basis) {
+      const label = sigmaLabel(price, stats);
+      button.setAttribute('aria-pressed', String(control.enabled));
+      const text = !control.enabled ? '' : stats ? label || 'σ bands' : 'σ unavailable';
+      if (output.textContent !== text) output.textContent = text;
+      const description = stats ? `Sample σ from ${stats.count} ${basis}` : `Insufficient variation or observations in ${basis}`;
+      output.title = description;
+      button.title = description;
+    },
+  };
+  button.addEventListener('click', () => {
+    preference.enabled = !preference.enabled;
+    redraw();
+  });
+  return control;
+}
+
+export function drawSigma(ctx, palette, { left, right, top, bottom, y }, stats, unit) {
+  if (!stats) return;
+  const { mean, standardDeviation: sd } = stats;
+  const color = palette.getPropertyValue('--plot-sigma').trim();
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, right - left, bottom - top);
+  ctx.clip();
+  ctx.fillStyle = color;
+  for (const width of [2, 1]) {
+    ctx.globalAlpha = width === 2 ? .07 : .12;
+    ctx.fillRect(left, y(mean + width * sd), right - left, y(mean - width * sd) - y(mean + width * sd));
+  }
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = ctx.fillStyle = color;
+  ctx.textAlign = 'left';
+  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.lineWidth = 1;
+  const labels = Math.abs(y(mean + sd) - y(mean)) >= 15;
+  for (const step of [-2, -1, 0, 1, 2]) {
+    const price = mean + step * sd, pos = y(price);
+    if (pos < top || pos > bottom) continue;
+    ctx.setLineDash(step === 0 ? [] : Math.abs(step) === 1 ? [6, 4] : [2, 4]);
+    ctx.beginPath();
+    ctx.moveTo(left, pos);
+    ctx.lineTo(right, pos);
+    ctx.stroke();
+    if (labels || step === 0) {
+      const title = step === 0 ? 'Mean' : `${step > 0 ? '+' : '−'}${Math.abs(step)}σ`;
+      ctx.fillText(`${title} · ${formatValue(price, unit)}`, left + 5, clamp(pos - 4, top + 11, bottom - 3));
+    }
+  }
+  ctx.restore();
 }
 
 function quantile(sorted, percentile) {
@@ -94,6 +177,11 @@ function draw(canvas) {
   const axisColor = palette.getPropertyValue('--muted').trim();
   const gridColor = palette.getPropertyValue('--plot-grid').trim();
   const originColor = palette.getPropertyValue('--plot-origin').trim();
+  const selected = model.sigma.select.value === '' ? 0 : Number(model.sigma.select.value);
+  const moments = model.moments[selected];
+  const mark = reference?.value ?? series[selected]?.points.findLast(point => Number.isFinite(point?.value))?.value;
+  model.sigma.update(moments, mark, model.sigmaBasis ?? 'plotted observations');
+  const bands = model.sigma.enabled ? moments : null;
   tooltip.hidden = true;
   model.nearest = null;
   model.clipped = 0;
@@ -109,7 +197,8 @@ function draw(canvas) {
   if (reference) prices.push(reference.value);
 
   const fitted = bounds(prices, unit, model.focused);
-  const base = { x: xRange ?? [starts[0], starts.at(-1)], y: [fitted.low, fitted.high] };
+  const yRange = sigmaBounds(fitted.low, fitted.high, bands);
+  const base = { x: xRange ?? [starts[0], starts.at(-1)], y: yRange };
   const viewport = model.zoom ?? base;
   const [first, last] = viewport.x, [low, high] = viewport.y;
   const left = width < 430 ? 53 : 66;
@@ -120,6 +209,7 @@ function draw(canvas) {
   const digits = Math.max(0, Math.min(6, Math.ceil(-Math.log10(step)) + Number(step / 10 ** Math.floor(Math.log10(step)) === 2.5)));
   const x = key => last === first ? (left + right) / 2 : left + (key - first) / (last - first) * (right - left);
   const y = value => bottom - (value - low) / (high - low) * (bottom - top);
+  drawSigma(ctx, palette, { left, right, top, bottom, y }, bands, unit);
   ctx.fillStyle = axisColor;
   ctx.textAlign = 'left';
   ctx.fillText(model.axisTitle ?? (unit === 'bp' ? 'Basis points' : 'Price'), 9, 15);
@@ -243,13 +333,14 @@ function draw(canvas) {
 
   const heading = document.createElement('strong');
   heading.textContent = describe(starts[hover]);
-  const levels = series.map(line => ({ label: line.label, value: line.points[hover]?.value }));
-  if (reference) levels.push(reference);
+  const levels = series.map((line, index) => ({ label: line.label, value: line.points[hover]?.value, moments: model.moments[index] }));
+  if (reference) levels.push({ ...reference, moments });
   const details = levels.map(level => {
     const row = document.createElement('div');
     const title = document.createElement('span'), price = document.createElement('span');
     title.textContent = level.label;
-    price.textContent = formatValue(level.value, unit);
+    const sigma = model.sigma.enabled ? sigmaLabel(level.value, level.moments) : '';
+    price.textContent = `${formatValue(level.value, unit)}${sigma ? ` · ${sigma}` : ''}`;
     row.append(title, price);
     return row;
   });
@@ -306,9 +397,28 @@ export function showChart(container, data) {
   const previous = charts.get(canvas);
   const view = JSON.stringify([data.label, data.focused, data.unit, data.series.map(line => line.label), data.starts]);
   const keepView = previous?.view === view;
+  const sigma = previous?.sigma ?? mountSigmaToggle(container, () => {
+    const current = charts.get(canvas);
+    current.zoom = null;
+    draw(canvas);
+  }, data.sigmaPreference);
+  const seriesKey = JSON.stringify(data.series.map(line => line.label));
+  if (previous?.seriesKey !== seriesKey) {
+    const label = sigma.select.selectedOptions[0]?.textContent;
+    sigma.select.replaceChildren(...data.series.map((line, index) => new Option(line.label, index)));
+    const index = data.series.findIndex(line => line.label === label);
+    sigma.select.value = String(Math.max(0, index));
+  }
+  sigma.select.hidden = data.series.length < 2;
+  if (!previous) sigma.select.addEventListener('change', () => {
+    charts.get(canvas).zoom = null;
+    draw(canvas);
+  });
   const model = {
     ...data, view, hover: keepView ? previous.hover : null, zoom: keepView ? previous.zoom : null,
     tooltip: container.querySelector('.chart-tip'),
+    sigma, seriesKey,
+    moments: data.series.map(line => sigmaMoments(line.points.map(point => point?.value), data.sigmaBasis ? minimumPercentileDays : 2)),
   };
   charts.set(canvas, model);
   draw(canvas);
@@ -340,8 +450,8 @@ export function sparkline(canvas, values, market) {
   ctx.stroke();
 }
 
-export function redrawCharts() {
-  document.querySelectorAll('canvas[data-curve]').forEach(draw);
+export function redrawCharts(root = document) {
+  root.querySelectorAll('canvas[data-curve]').forEach(draw);
 }
 
-window.addEventListener('resize', redrawCharts);
+window.addEventListener('resize', () => redrawCharts());

@@ -1,4 +1,4 @@
-import { canvasContext, clamp, formatValue, tickStep } from './chart.mjs';
+import { candleSigma, canvasContext, clamp, drawSigma, formatValue, mountSigmaToggle, sigmaBounds, tickStep } from './chart.mjs';
 import { contractLabel, currentMonth, isQuarter, liveBoardReader, typeLabel } from './curve-engine.mjs';
 
 const firstDay = '2021-01-01';
@@ -71,6 +71,7 @@ export function mountHourly(main, book, marketNames, getFeed) {
   const fields = form.elements;
   const canvas = panel.querySelector('canvas');
   const chart = canvas.parentElement;
+  const sigma = mountSigmaToggle(chart, draw);
   const title = panel.querySelector('.hourly-title');
   const coverage = panel.querySelector('.hourly-coverage');
   const status = panel.querySelector('.hourly-status');
@@ -178,13 +179,16 @@ export function mountHourly(main, book, marketNames, getFeed) {
     const palette = getComputedStyle(canvas);
     const color = name => palette.getPropertyValue(`--${name}`).trim();
     const [start, end] = view;
-    const left = 58, right = width - 14, top = 17, bottom = height - 34;
+    const left = 58, right = width - 14, top = 26, bottom = height - 34;
     if (right <= left) return;
     plot = { left, right };
     const x = stamp => left + (stamp - start) / (end - start) * (right - left);
     const first = lowerBound(candles, start);
     const stop = lowerBound(candles, end + 1);
     let low = Infinity, high = -Infinity;
+    const stats = candleSigma(candles);
+    const bands = sigma.enabled ? stats : null;
+    sigma.update(stats, candles.at(-1)?.[4], 'loaded hourly closes');
     for (let index = first; index < stop; index++) {
       low = Math.min(low, candles[index][3]);
       high = Math.max(high, candles[index][2]);
@@ -200,7 +204,9 @@ export function mountHourly(main, book, marketNames, getFeed) {
     const padding = Math.max((high - low) * 0.07, 0.05);
     low -= padding;
     high += padding;
+    [low, high] = sigmaBounds(low, high, bands);
     const y = price => bottom - (price - low) / (high - low) * (bottom - top);
+    drawSigma(ctx, palette, { left, right, top, bottom, y }, bands, 'bp');
     const step = tickStep(high - low);
     const digits = clamp(Math.ceil(-Math.log10(step)) + Number(step < 1), 0, 4);
     ctx.textAlign = 'right';

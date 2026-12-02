@@ -1,0 +1,32 @@
+<section id="sofr-sonia-mar28-mar29" data-viz-composition>
+  <div data-viz-container></div>
+  <script type="application/json" data-viz-chart>
+    {
+      "id": "sofr-sonia-mar28-mar29",
+      "title": "SOFR vs SONIA 3M spread curves",
+      "description": "Mar 2028–Mar 2029 reference window · Dashboard VWAP on 2 Dec 2026 at 09:39 London",
+      "height": 290,
+      "spec": {
+        "type": "line",
+        "x": "Period",
+        "y": ["SOFR", "SONIA", "SOFR − SONIA"],
+        "yLabel": "Basis points",
+        "showLegend": true,
+        "valueFormat": { "style": "decimal", "minimumFractionDigits": 2, "maximumFractionDigits": 2 }
+      },
+      "columns": ["Period", "SOFR", "SONIA", "SOFR − SONIA"],
+      "rows": [
+        ["Mar–Jun 28", -5.7992157697, -4.17224088, -1.6269748896999996],
+        ["Jun–Sep 28", -4.2386011553, -3.98643108, -0.2521700752999996],
+        ["Sep–Dec 28", -3.1829704257, -3.8219677, 0.6389972742999999],
+        ["Dec 28–Mar 29", -2.0037613994, -2.98559173, 0.9818303305999998]
+      ]
+    }
+  </script>
+</section>
+<script type="module">
+  import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.8.1/element.js";
+  const root = document.getElementById("sofr-sonia-mar28-mar29");
+  const config = JSON.parse(root.querySelector("[data-viz-chart]").textContent);
+  mountChart(root.querySelector("[data-viz-container]"), config);
+</script>

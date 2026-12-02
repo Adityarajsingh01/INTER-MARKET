@@ -57,6 +57,6 @@ py -3 import_catalog.py 'C:\path\to\instrument-exports'
 
 Restart the dashboard after refreshing the catalogue. The importer uses contract names, IDs, and last/settlement prices from the exports.
 
-Windows Task Scheduler runs **Intermarket Dashboard - QuantHub History** at 07:00 London time each day under the signed-in user's profile. It catches up after a missed start and retries failed runs hourly. It needs the existing QuantHub configuration and access to the company network. View recent runs in `history-refresh.log`.
+Windows Task Scheduler runs **Intermarket Dashboard - QuantHub History** daily at 07:00 UTC (12:30 India time) under the signed-in user's profile. It catches up after a missed start and retries failed runs hourly. It needs the existing QuantHub configuration and access to the company network. View recent runs in `history-refresh.log`.
 
-Live Prices shows the last successful QuantHub refresh in London time and checks for updated history every two minutes while visible. A failed attempt shows a stale-history warning and preserves the last successful timestamp and closes. The warning clears after the next success. To run an on-demand refresh, start the scheduled task or run `python refresh_history.py`.
+Live Prices shows the last successful QuantHub refresh in London time and checks for updated history every two minutes while visible. A failed attempt shows a stale-history warning and preserves the last successful timestamp and closes. The warning clears after the next success. To run an on-demand refresh, start the scheduled task or run `python refresh_history.py`. Use `--full` to reload the complete lookback after changing the instrument catalogue.
