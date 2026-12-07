@@ -9,12 +9,23 @@ export const strategyTenors = [3, 6, 9, 12, 24];
 export const percentileWindows = [30, 60, 90, 240, 365, 540];
 export const minimumPercentileDays = 5;
 export const strategyRangeWindows = [30, 60, 240, 560];
+export const curvePivotToleranceBp = 0.10;
 const DAY_MS = 86_400_000;
 const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const londonMonth = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Europe/London', year: 'numeric', month: 'numeric', day: 'numeric',
 });
 export const isQuarter = month => month % 3 === 2;
+export function genericFront(market, now = new Date()) {
+  const month = now.getUTCFullYear() * 12 + now.getUTCMonth();
+  let front = month + (2 - month % 3 + 3) % 3;
+  if (front === month) {
+    const first = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const wednesday = 15 + (3 - first.getUTCDay() + 7) % 7;
+    if (now.getUTCDate() >= wednesday - (market === 'I' ? 1 : 0)) front += 3;
+  }
+  return market === 'SR3' || market === 'SO3' ? front - 3 : front;
+}
 export const monthLabel = month => `${monthNames[month % 12]} ${Math.floor(month / 12) % 100}`;
 export const keyOf = (market, family, start, tenor = 0) => `${market}/${family}/${start}/${tenor}`;
 export const typeLabel = (family, tenor) => family === 'out' ? 'Outright' : `${tenor}M ${family}`;
@@ -30,6 +41,50 @@ export function contractLabel(family, start, tenor) {
 }
 
 export const packageDeliveries = (family, start, tenor) => offsets[family](tenor).map(offset => start + offset);
+
+export function outrightChartLegs(orders) {
+  const combined = new Map();
+  for (const [market, family, delivery, tenor, weight] of orders) {
+    const months = packageDeliveries(family, delivery, tenor);
+    const weights = family === 'out' ? [1] : family === 'spread' ? [1, -1] : [1, -2, 1];
+    months.forEach((month, index) => {
+      const key = keyOf(market, 'out', month);
+      const net = (combined.get(key)?.[4] ?? 0) + weight * weights[index];
+      combined.set(key, [market, 'out', month, 0, net]);
+    });
+  }
+  return [...combined.values()].filter(order => order[4] !== 0);
+}
+
+export function spreadLotBreakdown(orders) {
+  const markets = new Map();
+  for (const [market, , , , lots] of orders) {
+    markets.set(market, (markets.get(market) ?? 0) + Math.abs(lots));
+  }
+  const net = outrightChartLegs(orders).sort((left, right) => left[2] - right[2]);
+  return [...markets].flatMap(([market, gross]) => {
+    const tolerance = gross * Number.EPSILON * 4;
+    const positions = net.filter(order => order[0] === market && Math.abs(order[4]) > tolerance);
+    const longs = positions.filter(order => order[4] > 0).map(([, , delivery, , lots]) => ({ delivery, lots }));
+    const shorts = positions.filter(order => order[4] < 0).map(([, , delivery, , lots]) => ({ delivery, lots: -lots }));
+    // Pair opposing positions in maturity order, leaving any unmatched contracts as outrights.
+    const terms = [];
+    let buy = 0, sell = 0;
+    while (buy < longs.length && sell < shorts.length) {
+      const long = longs[buy], short = shorts[sell];
+      const lots = Math.min(long.lots, short.lots);
+      const front = Math.min(long.delivery, short.delivery), back = Math.max(long.delivery, short.delivery);
+      terms.push({ market, front, back, lots: long.delivery === front ? lots : -lots });
+      long.lots -= lots;
+      short.lots -= lots;
+      if (long.lots <= tolerance) buy++;
+      if (short.lots <= tolerance) sell++;
+    }
+    for (const { delivery, lots } of longs.slice(buy)) terms.push({ market, front: delivery, lots });
+    for (const { delivery, lots } of shorts.slice(sell)) terms.push({ market, front: delivery, lots: -lots });
+    return terms.sort((left, right) => left.front - right.front);
+  });
+}
 
 export function currentMonth() {
   const parts = londonMonth.formatToParts();
@@ -103,6 +158,82 @@ export function packageValue(family, values) {
   if (family === 'out') return front;
   if (family === 'spread') return (front - middle) * 100;
   return ((front - middle) - (middle - back)) * 100;
+}
+
+// Confirm a turn only after the curve has moved at least the stated amount away from the extreme.
+export function curvePivotMarkers(points, tolerance) {
+  const pivots = new Map();
+  let direction = 0, extreme, previous;
+  for (const [delivery, value] of points) {
+    if (!Number.isFinite(value)) {
+      direction = 0;
+      extreme = previous = undefined;
+      if (pivots.size) break;
+      continue;
+    }
+    if (!previous || delivery - previous !== 3) {
+      if (pivots.size) break;
+      direction = 0;
+      extreme = [delivery, value];
+    }
+    previous = delivery;
+    const change = value - extreme[1];
+    if (direction === 0 && Math.abs(change) >= tolerance) {
+      direction = Math.sign(change);
+      extreme = [delivery, value];
+    } else if (direction !== 0 && direction * change > 0) {
+      extreme = [delivery, value];
+    } else if (direction !== 0 && direction * change <= -tolerance) {
+      if (direction < 0) pivots.set(extreme[0], 'low');
+      else if (pivots.size) {
+        pivots.set(extreme[0], 'high');
+        break;
+      }
+      direction *= -1;
+      extreme = [delivery, value];
+    }
+  }
+  return pivots;
+}
+
+export function outrightPivotChoices(book, feed, preferredMarkets = [], closeDay) {
+  if (!book || (closeDay === undefined && feed?.state !== 'connected')) return [];
+  const read = closeDay === undefined ? liveBoardReader(book, feed.quotes) : marketReader(book, 'close', closeDay);
+  const preferred = [...new Set(preferredMarkets)].filter(id => markets.some(market => market.id === id));
+  const order = [...new Set([...preferred, ...markets.map(market => market.id)])];
+  const outrights = order.flatMap(id => {
+    const market = markets.find(item => item.id === id);
+    if (!market) return [];
+    const starts = curveStarts(book, [id], 'out', 0, {});
+    const pivots = curvePivotMarkers(starts.map(start => [start, read(id, 'out', start)?.value]), curvePivotToleranceBp / 100);
+    return [...pivots].map(([start, kind]) => {
+      const record = book.listed.get(keyOf(id, 'out', start));
+      const contract = `${market.name} ${monthLabel(start)}`;
+      return {
+        key: `${id}/${start}`, id, start, kind, contract,
+        label: `${market.name} · ${kind === 'low' ? 'Pivot low' : 'Next peak'} · ${monthLabel(start)}`,
+        closes: record?.dailyCloses?.filter(([, close]) => Number.isFinite(close) && !outOfScaleOutright(record, close)),
+      };
+    });
+  });
+  const spreads = preferred.flatMap((id, index) => preferred.slice(index + 1).flatMap(other =>
+    ['low', 'high'].flatMap(kind => {
+      const left = outrights.find(choice => choice.id === id && choice.kind === kind);
+      const right = outrights.find(choice => choice.id === other && choice.kind === kind);
+      if (!left || !right) return [];
+      const rightCloses = new Map(right.closes);
+      const closes = (left.closes ?? []).flatMap(([day, close]) => {
+        const otherClose = rightCloses.get(day);
+        return Number.isFinite(otherClose) ? [[day, (close - otherClose) * 100]] : [];
+      });
+      return [{
+        key: `spread/${left.key}/${right.key}`, unit: 'bp',
+        label: `${kind === 'low' ? 'Pivot low spread' : 'Next peak spread'} · ${left.contract} − ${right.contract}`,
+        legs: [[left.id, 'out', left.start, 0, 1], [right.id, 'out', right.start, 0, -1]],
+        closes,
+      }];
+    })));
+  return [...spreads, ...outrights];
 }
 
 const marketUnits = (family, market, value) => family !== 'out' && market !== 'SR3' ? value * 100 : value;
@@ -261,10 +392,12 @@ export function historicalPercentiles(book, today, window) {
     };
   }
 
-  function strategySample(strategy, market, start, read) {
+  function strategySample(strategy, market, start, read, fallback = false) {
     const legs = strategy.legs.map(leg => {
       const args = strategyLegArgs(leg, market, start);
-      return { args, basis: read(...args)?.source === 'Implied' ? 'implied' : 'listed', weight: strategyLegWeight(leg) };
+      const point = read(...args);
+      const basis = point?.source === 'Implied' ? 'implied' : !point && fallback ? 'fallback' : 'listed';
+      return { args, basis, weight: strategyLegWeight(leg) };
     });
     const recipe = JSON.stringify(strategy.legs);
     let cache = strategySamples.get(strategy);
@@ -299,8 +432,8 @@ export function historicalPercentiles(book, today, window) {
       const basis = point?.source === 'Implied' ? 'implied' : point ? 'listed' : 'fallback';
       return sample(market, family, start, tenor, basis).rows;
     },
-    strategyRows(strategy, market, start, read) {
-      return strategySample(strategy, market, start, read).rows;
+    strategyRows(strategy, market, start, read, fallback = false) {
+      return strategySample(strategy, market, start, read, fallback).rows;
     },
     rank(market, family, start, tenor, point) {
       const { rows, basis, legs } = sample(market, family, start, tenor, point.source === 'Implied' ? 'implied' : 'fallback');
@@ -429,7 +562,8 @@ export function readStrategy(strategy, market, start, read) {
   } : null;
 }
 
-export function strategyStarts(book, strategy, filters) {
+export function strategyStarts(book, strategy, filters, market) {
+  const series = strategySeries(strategy).filter(line => market === undefined || line.id === market);
   const first = strategy.legs.find(leg => leg.delivery == null);
   const available = (series, start) => strategy.legs.every(leg => {
     const [id, family, delivery, tenor] = strategyLegArgs(leg, series.id, start);
@@ -437,12 +571,12 @@ export function strategyStarts(book, strategy, filters) {
   });
   if (!first) {
     const start = Math.min(...strategy.legs.map(leg => leg.delivery));
-    return strategySeries(strategy).some(series => available(series, start)) ? [start] : [];
+    return series.some(line => available(line, start)) ? [start] : [];
   }
-  const scope = first.market === 'same' ? markets.map(market => market.id) : [first.market];
+  const scope = first.market === 'same' ? series.map(line => line.id) : [first.market];
   const candidates = curveStarts(book, scope, first.family, first.tenor, { cadence: 'all', earlier: true });
   const datesFilter = { now: currentMonth(), ...filters };
   return candidates.map(start => start - first.offset * 3).filter(start =>
-    passDate(start, datesFilter) && strategySeries(strategy).some(series => available(series, start)),
+    passDate(start, datesFilter) && series.some(line => available(line, start)),
   );
 }

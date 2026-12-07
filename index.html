@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Intermarket Dashboard</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/open-interest.css">
   <script type="module" src="/app.mjs"></script>
 </head>
 <body>
@@ -17,13 +18,10 @@
       <a href="#vwap"><span class="nav-icon icon-grid" aria-hidden="true"></span>VWAP Board</a>
       <a href="#prices"><span class="nav-icon icon-prices" aria-hidden="true"></span>Live Prices</a>
       <a href="#compare"><span class="nav-icon icon-curve" aria-hidden="true"></span>Intermarket Compare</a>
-      <a href="#matched"><span class="nav-icon icon-layers" aria-hidden="true"></span>USD-matched Structures</a>
-      <a href="#signals"><span class="nav-icon icon-sliders" aria-hidden="true"></span>Market Signals</a>
+      <a href="#oi"><span class="nav-icon icon-grid" aria-hidden="true"></span>Open Interest</a>
       <a href="#hourly"><span class="nav-icon icon-candles" aria-hidden="true"></span>Hourly History</a>
-      <a href="#curves"><span class="nav-icon icon-curve" aria-hidden="true"></span>Curves</a>
+      <a href="#generic-structures"><span class="nav-icon icon-candles" aria-hidden="true"></span>Generic Structures</a>
       <a href="#strategies"><span class="nav-icon icon-layers" aria-hidden="true"></span>Strategies</a>
-      <a href="#structures"><span class="nav-icon icon-curve" aria-hidden="true"></span>Structures</a>
-      <a href="#simulator"><span class="nav-icon icon-sliders" aria-hidden="true"></span>Simulator</a>
     </nav>
     <div class="rail-footer"><span class="rail-lock" aria-hidden="true"></span>Local workspace</div>
   </aside>
@@ -94,6 +92,16 @@
       <label class="input-label" hidden>Closing date <input id="price-curve-date" type="date"></label>
       <span class="price-curve-close-status" role="status"></span>
     </div>
+    <section id="price-curve-lots" class="price-curve-lots" aria-labelledby="price-curve-lot-heading" hidden>
+      <div class="control-group">
+        <h3 id="price-curve-lot-heading">Net spread lots</h3>
+        <label class="input-label">Delivery <select id="price-curve-lot-delivery"></select></label>
+        <label class="input-label">Market or pair <select id="price-curve-lot-market"></select></label>
+        <button class="button small" type="button" id="price-curve-wishlist">Add to wishlist</button>
+      </div>
+      <ul id="price-curve-lot-output" aria-live="polite"></ul>
+      <p>Per +1 unit of the structure. Positive spread lots buy the near contract and sell the far contract.</p>
+    </section>
     <div id="price-delivery-chart" class="chart-shell"></div>
     <div class="chart-legend price-curve-legend" role="group" aria-label="Visible chart lines"></div>
     <div id="price-delivery-values"></div>

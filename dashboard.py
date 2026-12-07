@@ -14,12 +14,18 @@ from urllib.parse import parse_qs, urlsplit
 
 from hourly_history import HourlyHistory, selection
 from live_session import LiveSession
-from structure_history import StructureWarmup, previous_closes, request_parameters, structure_bars, structure_daily_closes, warmup_codes
+from open_interest import OpenInterest
+from structure_history import StructureWarmup, previous_closes, request_parameters, rolling_structure_bars, rolling_structure_chunks, structure_bars, structure_daily_closes, warmup_codes
+from vwap_history import VwapHistory
 from market_context import market_context
+from wishlist import Wishlist
 
 ROOT = Path(__file__).resolve().parent
 CATALOG = json.loads((ROOT / "catalog.json").read_text(encoding="utf-8"))
 INSTRUMENTS = sorted({row["id"] for row in CATALOG})
+INSTRUMENT_IDS = frozenset(INSTRUMENTS)
+VWAP_HISTORY = VwapHistory(ROOT / ".hourly-history" / "lightstreamer-vwap.sqlite3")
+WISHLIST = Wishlist(ROOT / ".hourly-history" / "wishlist.json.gz", CATALOG)
 SERVER = "https://ls.prod-live.hertshtengroup.com/"
 CLIENT_ID = "b6bd48fa-55db-41aa-9af8-e74283e478fb"
 AUTHORITY = "https://login.microsoftonline.com/0753c1a4-2be6-4a86-8763-32ae847e1186"
@@ -104,8 +110,10 @@ class Feed:
         if saved and WORK_EMAIL.fullmatch(saved[0]):
             self.start(saved[0], saved_cache=saved[1])
 
-    def start(self, email, *, saved_cache=None):
+    def start(self, email, *, saved_cache=None, expected_generation=None, retry_delay=15):
         with self.lock:
+            if expected_generation is not None and expected_generation != self.generation:
+                return False
             if self.state not in {"offline", "error"}:
                 return False
             old_client, self.client = self.client, None
@@ -121,7 +129,8 @@ class Feed:
             self.message = "Restoring the live session…" if saved_cache is not None else "Checking Microsoft sign-in…"
         if old_client is not None:
             old_client.disconnect()
-        threading.Thread(target=self.authenticate, args=(generation, cancel, email, saved_cache), daemon=True).start()
+        threading.Thread(target=self.authenticate,
+                         args=(generation, cancel, email, saved_cache, retry_delay), daemon=True).start()
         return True
 
     def error(self, generation, message):
@@ -142,19 +151,29 @@ class Feed:
             self.resume_warning = ""
             return True
 
-    def authenticate(self, generation, cancel, email, saved_cache=None):
+    def authenticate(self, generation, cancel, email, saved_cache=None, retry_delay=15):
         stage = "Microsoft sign-in"
         silent_only = saved_cache is not None
         try:
             import msal
             import lightstreamer.client  # Check availability before asking for sign-in.
+            from requests.exceptions import ConnectionError as RequestConnectionError, Timeout
         except ImportError:
             self.error(generation, "Live dependencies are missing. Install requirements.txt and restart.")
             return
 
+        def retry_saved(message):
+            self.error(generation, f"{message} Retrying automatically.")
+            if not cancel.wait(retry_delay):
+                self.start(email, saved_cache=cache.serialize(), expected_generation=generation,
+                           retry_delay=min(retry_delay * 2, 300))
+
+        def transient(result):
+            return (result or {}).get("error") in {"temporarily_unavailable", "server_error"}
+
+        remembered = silent_only
         try:
             cache = msal.SerializableTokenCache()
-            remembered = saved_cache is not None
             if not remembered:
                 saved = self.session.load()
                 if saved and saved[0].casefold() == email.casefold():
@@ -173,12 +192,15 @@ class Feed:
                 if (account.get("username") or "").casefold() != email.casefold():
                     app.remove_account(account)
             accounts = app.get_accounts(username=email)
-            result = app.acquire_token_silent(SCOPES, account=accounts[0]) if accounts else None
+            result = app.acquire_token_silent_with_error(SCOPES, account=accounts[0]) if accounts else None
             if not result or "access_token" not in result:
                 if cancel.is_set():
                     return
                 if silent_only:
-                    self.error(generation, "Microsoft requires sign-in again. Open Feed details to reconnect.")
+                    if transient(result):
+                        retry_saved("Microsoft sign-in is temporarily unavailable.")
+                    else:
+                        self.error(generation, "Microsoft requires sign-in again. Open Feed details to reconnect.")
                     return
                 flow = app.initiate_device_flow(scopes=SCOPES)
                 if "user_code" not in flow:
@@ -209,15 +231,25 @@ class Feed:
                 stage = "Lightstreamer setup"
                 if not self.connect(generation, email, result["access_token"]):
                     return
+                retry_delay = 15
                 refresh_after = max(15, int(result.get("expires_in") or 3600) - 120)
                 if cancel.wait(refresh_after):
                     return
                 stage = "Microsoft token renewal"
                 accounts = app.get_accounts(username=email)
-                result = app.acquire_token_silent(SCOPES, account=accounts[0], force_refresh=True) if accounts else None
+                result = app.acquire_token_silent_with_error(SCOPES, account=accounts[0], force_refresh=True) if accounts else None
                 if "access_token" not in (result or {}):
-                    self.error(generation, "The market-data session expired. Sign in again to resume the feed.")
+                    if remembered and transient(result):
+                        retry_saved("Microsoft token renewal is temporarily unavailable.")
+                    else:
+                        self.error(generation, "The market-data session expired. Sign in again to resume the feed.")
                     return
+        except (RequestConnectionError, Timeout) as error:
+            message = connection_problem(stage, error)
+            if remembered:
+                retry_saved(message)
+            else:
+                self.error(generation, message)
         except Exception as error:
             self.error(generation, connection_problem(stage, error))
 
@@ -321,6 +353,7 @@ class Feed:
 
 
 FEED = Feed()
+OPEN_INTEREST = OpenInterest()
 HOURLY = HourlyHistory()
 STRUCTURE_WARMUP = StructureWarmup(HOURLY)
 FILES = {
@@ -330,10 +363,15 @@ FILES = {
     "/curve-engine.mjs": ("curve-engine.mjs", "text/javascript; charset=utf-8"),
     "/chart.mjs": ("chart.mjs", "text/javascript; charset=utf-8"),
     "/hourly.mjs": ("hourly.mjs", "text/javascript; charset=utf-8"),
+    "/generic-structures.mjs": ("generic-structures.mjs", "text/javascript; charset=utf-8"),
+    "/wishlist.mjs": ("wishlist.mjs", "text/javascript; charset=utf-8"),
     "/strategy-history.mjs": ("strategy-history.mjs", "text/javascript; charset=utf-8"),
     "/structures.mjs": ("structures.mjs", "text/javascript; charset=utf-8"),
     "/market-signals.mjs": ("market-signals.mjs", "text/javascript; charset=utf-8"),
     "/intermarket-comparison.mjs": ("intermarket-comparison.mjs", "text/javascript; charset=utf-8"),
+    "/open-interest.mjs": ("open-interest.mjs", "text/javascript; charset=utf-8"),
+    "/open-interest.html": ("open-interest.html", "text/html; charset=utf-8"),
+    "/open-interest.css": ("open-interest.css", "text/css; charset=utf-8"),
     "/catalog.json": ("catalog.json", "application/json; charset=utf-8"),
 }
 
@@ -358,6 +396,22 @@ class Handler(BaseHTTPRequestHandler):
     def json_reply(self, payload, status=200):
         self.reply(json.dumps(payload).encode(), "application/json; charset=utf-8", status)
 
+    def stream_generic_history(self, chunks):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for chunk in chunks:
+                self.wfile.write((json.dumps(chunk, separators=(",", ":")) + "\n").encode())
+                self.wfile.flush()
+            self.wfile.write(b'{"complete":true}\n')
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def do_GET(self):
         if not self.valid_host():
             self.json_reply({"error": "Invalid host."}, 403)
@@ -365,6 +419,13 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/api/feed":
             self.json_reply(FEED.snapshot())
+        elif url.path == "/api/wishlist":
+            self.json_reply(WISHLIST.snapshot())
+        elif url.path == "/api/oi":
+            try:
+                self.json_reply(OPEN_INTEREST.snapshot())
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
         elif url.path == "/api/structure-warmup":
             self.json_reply(STRUCTURE_WARMUP.status())
         elif url.path == "/api/market-context":
@@ -393,12 +454,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(result, status)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass  # The browser changed its selection while the cache filled.
-        elif url.path in {"/api/structure-bars", "/api/structure-reference", "/api/structure-closes"}:
+        elif url.path == "/api/live-vwap":
+            try:
+                result = VWAP_HISTORY.read(parse_qs(url.query, max_num_fields=4), INSTRUMENT_IDS)
+                self.json_reply(result)
+            except (ValueError, OverflowError) as error:
+                self.json_reply({"error": str(error)}, 400)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+        elif url.path in {"/api/structure-bars", "/api/structure-reference", "/api/structure-closes", "/api/generic-structure-bars"}:
             try:
                 params = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
                 if url.path == "/api/structure-reference":
                     result = previous_closes(HOURLY, params)
                     status = 502 if result["warning"] and not any(result["closes"]) else 200
+                elif url.path == "/api/generic-structure-bars":
+                    if self.headers.get("Accept") == "application/x-ndjson":
+                        chunks = rolling_structure_chunks(HOURLY, params)
+                        self.stream_generic_history(chunks)
+                        return
+                    result = rolling_structure_bars(HOURLY, params)
+                    status = 502 if result["warnings"] and not result["candles"] else 200
                 elif url.path == "/api/structure-closes":
                     result = structure_daily_closes(HOURLY, params)
                     status = 502 if result["warnings"] and not any(result["closes"]) else 200
@@ -430,6 +506,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply({"error": "Windows could not clear the saved live session. Try Disconnect again."}, 500)
             else:
                 self.json_reply({"ok": True})
+            return
+        if self.path == "/api/wishlist":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 512_000:
+                    raise ValueError("The wishlist request is too large or empty.")
+                result = WISHLIST.change(json.loads(self.rfile.read(size)))
+            except (ValueError, OverflowError) as error:
+                self.json_reply({"error": str(error)}, 400)
+            except OSError:
+                self.json_reply({"error": "The dashboard could not save the wishlist."}, 500)
+            else:
+                self.json_reply(result)
             return
         if self.path == "/api/structure-warmup":
             try:
@@ -488,6 +577,10 @@ if __name__ == "__main__":
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"Intermarket dashboard: {url}", flush=True)
         FEED.resume()
+        OPEN_INTEREST.start()
+        stop_recording = threading.Event()
+        threading.Thread(target=VWAP_HISTORY.record_feed, args=(FEED, stop_recording), daemon=True).start()
+        threading.Thread(target=WISHLIST.monitor, args=(FEED, stop_recording), daemon=True).start()
         if not args.no_browser:
             threading.Timer(0.35, webbrowser.open, args=(url,)).start()
         try:
@@ -495,4 +588,6 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         finally:
+            stop_recording.set()
+            OPEN_INTEREST.stop_event.set()
             FEED.stop()

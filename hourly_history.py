@@ -46,21 +46,30 @@ def generic_delivery(front, generic):
     return front + (generic - 1) * 3
 
 
-def windows(start, end):
+def windows(start, end, *, market=None, imm=False):
     if start >= end:
         return
-    # The front delivery advances on Mar 1, Jun 1, Sep 1 and Dec 1 UTC.
+    def roll_day(delivery):
+        first = month_day(delivery)
+        if not (market or imm):
+            return first
+        wednesday = first + timedelta(days=14 + (2 - first.weekday()) % 7)
+        # Keep the expiring contract through its last trading date. Euribor normally stops on Monday.
+        return wednesday - timedelta(days=1) if market == "I" else wednesday
+
     month = month_index(start)
     delivery = month + (2 - month) % 3
-    if delivery == month:
+    if start >= roll_day(delivery):
         delivery += 3
-    while max(FIRST_DAY, month_day(delivery - 3)) < end:
-        yield delivery, max(FIRST_DAY, month_day(delivery - 3)), month_day(delivery)
+    while max(FIRST_DAY, roll_day(delivery - 3)) < end:
+        # SOFR and SONIA are named for the start of the accrual quarter.
+        front = delivery - 3 if market in {"SR3", "SO3"} else delivery
+        yield front, max(FIRST_DAY, roll_day(delivery - 3)), roll_day(delivery)
         delivery += 3
 
 
 def listed_spread_ranks(catalogue, market, tenor, today):
-    front = next(windows(today, today + timedelta(days=1)))[0]
+    front = next(windows(today, today + timedelta(days=1), market=market))[0]
     return {
         1 + (item["start"] - front) // 3
         for item in catalogue
@@ -101,15 +110,6 @@ class HourlyHistory:
         return self.client.get("ohlc/", {
             "instruments": ",".join(sorted(codes)), "interval": interval, "start": start, "end": end - 1,
         }, protected=True)
-
-    def block(self, delivery, first, last, fixed_code=None, *, generic=1):
-        group = "rolling" if generic == 1 else "rolling-g2-g3"
-        ranks = (1,) if generic == 1 else (2, 3)
-        codes = {fixed_code} if fixed_code else {
-            package_code(market, family, tenor, generic_delivery(delivery, rank))
-            for market, family, tenor, rank in product(MARKETS, FAMILIES, TENORS, ranks)
-        }
-        return self.cached_bars(f"{delivery}-{fixed_code or group}", codes, first, last)
 
     def cached_bars(self, key, codes, first, last, interval="1H", *, shared=False, cache_only=False):
         start = utc_stamp(first)
@@ -178,20 +178,20 @@ class HourlyHistory:
                 return cached, "QuantHub candles could not be saved to the local cache."
             return cached, None
 
-    def extended_blocks(self, market, tenor, generic, start, end):
+    def rolling_blocks(self, market, family, tenor, generic, start, end, *, cache_only=False):
         # Pull up to four successive contracts per request and retain each contract's own roll window.
-        periods = windows(FIRST_DAY, today_utc() + timedelta(days=1))
+        periods = windows(FIRST_DAY, today_utc() + timedelta(days=1), market=market)
         years = [list(group) for _, group in groupby(periods, key=lambda period: period[1].year)]
         for year in reversed(years):
             first, last = year[0][1], year[-1][2]
             if first >= end or last <= start:
                 continue
             codes = {
-                delivery: package_code(market, "spread", tenor, generic_delivery(delivery, generic))
+                delivery: package_code(market, family, tenor, generic_delivery(delivery, generic))
                 for delivery, _, _ in year
             }
-            key = f"{first}-{last}-{market}-{tenor}-S{generic}"
-            data, error = self.cached_bars(key, set(codes.values()), first, last)
+            key = f"rolling-v2-{first}-{last}-{market}-{family}-{tenor}-{generic}"
+            data, error = self.cached_bars(key, set(codes.values()), first, last, cache_only=cache_only)
             for delivery, lower, upper in year:
                 if lower < end and upper > start:
                     code = codes[delivery]
@@ -209,12 +209,6 @@ class HourlyHistory:
             data, error = self.cached_bars(key, {code}, first, last, interval, cache_only=cache_only)
             yield first, last, code, data.get(code, ()), error
 
-    def listed_blocks(self, market, family, tenor, start, end, generic):
-        for delivery, first, last in reversed(list(windows(start, end))):
-            data, error = self.block(delivery, first, last, generic=generic)
-            code = package_code(market, family, tenor, generic_delivery(delivery, generic))
-            yield first, last, code, data.get(code, ()), error
-
     def series(self, market, family, tenor, contract, start, end, generic=1, interval="1H", preview=False, *, cache_only=False):
         candles = []
         missing = []
@@ -228,10 +222,8 @@ class HourlyHistory:
             blocks = [(start, end, code, data.get(code, ()), error)]
         elif contract is not None:
             blocks = self.fixed_blocks(market, family, tenor, contract, start, end, interval, cache_only=cache_only)
-        elif generic not in GENERICS:
-            blocks = self.extended_blocks(market, tenor, generic, start, end)
         else:
-            blocks = self.listed_blocks(market, family, tenor, start, end, generic)
+            blocks = self.rolling_blocks(market, family, tenor, generic, start, end, cache_only=cache_only)
         for first, last, code, bars, error in blocks:
             lower = utc_stamp(max(start, first)) * 1000
             upper = utc_stamp(min(end, last)) * 1000
@@ -295,9 +287,10 @@ def selection(params, catalogue):
 if __name__ == "__main__":
     history = HourlyHistory()
     failures = 0
-    for delivery, first, last in reversed(list(windows(FIRST_DAY, today_utc() + timedelta(days=1)))):
-        for generic, label in ((1, "G1"), (2, "G2/G3")):
-            data, error = history.block(delivery, first, last, generic=generic)
-            print(f"{first} to {last} {label}: {sum(map(len, data.values())):,} candles" + (f". {error}" if error else ""), flush=True)
-            failures += bool(error)
+    for market, family, tenor, generic in product(MARKETS, FAMILIES, TENORS, GENERICS):
+        result = history.series(market, family, tenor, None, FIRST_DAY, today_utc() + timedelta(days=1), generic)
+        warnings = result["warnings"]
+        print(f"{market} {tenor}M {family} G{generic}: {len(result['candles']):,} candles" +
+              (f". {'; '.join(warnings)}" if warnings else ""), flush=True)
+        failures += bool(warnings)
     raise SystemExit(bool(failures))

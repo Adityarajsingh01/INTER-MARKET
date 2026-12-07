@@ -1,6 +1,6 @@
 import {
-  closeMoments, closeZScore, closingRanges, currentMonth, historicalCloseReader, historicalPercentiles, isQuarter,
-  liveBoardReader, londonDay, marketReader, markets, minimumPercentileDays, monthLabel, packageDeliveries,
+  closeMoments, closeZScore, closingRanges, curveStarts, currentMonth, historicalCloseReader, historicalPercentiles, isQuarter,
+  liveBoardReader, londonDay, marketReader, markets, minimumPercentileDays, monthLabel, outrightPivotChoices, packageDeliveries,
   packageValue, readStrategy, strategyRangeWindows, strategySeries, strategyStarts, typeLabel,
 } from './curve-engine.mjs';
 import { formatValue, showChart } from './chart.mjs';
@@ -25,6 +25,302 @@ const matchProducts = [['spread', 3], ['spread', 6], ['fly', 3], ['fly', 6]];
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const signedUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' });
 const positiveNumber = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : null;
+
+function trendBatches(items, recipe) {
+  const batches = [];
+  let batch = [], codes = new Set();
+  for (const item of items) {
+    const legs = item[recipe].map(order => order.slice(0, 4).join('/'));
+    if (batch.length === 3 || new Set([...codes, ...legs]).size > 50) {
+      if (batch.length) batches.push(batch);
+      batch = [];
+      codes = new Set();
+    }
+    batch.push(item);
+    legs.forEach(code => codes.add(code));
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+async function quarterlyTrades(items, interval, day, signal) {
+  async function fetchBatch(batch, recipe) {
+    const params = new URLSearchParams({ interval, from: iso(day - 13), through: iso(day),
+      legs: JSON.stringify(batch.map(item => item[recipe])) });
+    try {
+      const response = await fetch(`/api/structure-bars?${params}`, { signal });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || data.warnings?.join(' · ') || `HTTP ${response.status}`);
+      return batch.map((item, index) => [item.key, {
+        rows: new Map((data.series[index] ?? []).map(([stamp, open, high, low, close]) =>
+          [stamp, item.pivot ? { value: close / 100 } : { open, high, low, value: close }])),
+        warnings: data.warnings ?? [],
+        implied: recipe === 'outrights' || item.implied,
+      }]);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return batch.map(item => [item.key, { rows: new Map(), warnings: [error.message] }]);
+    }
+  }
+
+  const results = new Map((await Promise.all(trendBatches(items, 'legs').map(batch => fetchBatch(batch, 'legs')))).flat());
+  const cutoff = (day - 6) * dayMs;
+  const recentCount = record => [...record.rows.keys()].filter(stamp => stamp >= cutoff).length;
+  const fallback = items.filter(item => item.outrights?.length && JSON.stringify(item.legs) !== JSON.stringify(item.outrights) &&
+    recentCount(results.get(item.key)) < 2 && !results.get(item.key).warnings.length);
+  const alternate = (await Promise.all(trendBatches(fallback, 'outrights').map(batch => fetchBatch(batch, 'outrights')))).flat();
+  for (const [key, record] of alternate) {
+    const primary = results.get(key);
+    if (recentCount(record) > recentCount(primary) || (!primary.rows.size && record.rows.size)) results.set(key, record);
+    else primary.warnings.push(...record.warnings);
+  }
+  return results;
+}
+
+export function mountQuarterlyTrends(main, { getBook, getFeed, getStrategies, getTarget }) {
+  main.innerHTML = `<section class="panel quarterly-trends">
+    <div class="panel-head"><div><h2>Quarterly Strategy Trends</h2>
+      <p>QuantHub strategy OHLC and pivot outright trade prices.</p></div></div>
+    <div class="toolbar">
+      <label class="input-label">Market <select id="trend-market">${marketChoices.map(({ id, label }) => option(id, label)).join('')}
+        <option value="intermarket">Fixed intermarket</option></select></label>
+      <label class="input-label">Strategy <select id="trend-strategy"></select></label>
+      <label class="input-label">Delivery <select id="trend-delivery"></select></label>
+      <label class="input-label">Window <select id="trend-window"><option value="7">1 week</option><option value="14" selected>2 weeks</option></select></label>
+      <label class="input-label">Interval <select id="trend-interval"><option value="1h">1 hour</option><option value="10m">10 min</option></select></label>
+      <label class="input-label">Pivot outright <select id="trend-pivot"></select></label>
+      <button type="button" class="button small" id="trend-refresh">Refresh</button>
+    </div>
+    <p class="trend-status" id="trend-status" role="status"></p>
+    <h3 id="trend-strategy-title" class="trend-strategy-title">Strategy candlesticks</h3>
+    <div class="chart-shell" id="trend-chart"></div>
+    <div class="chart-legend" id="trend-legend" role="group" aria-label="Choose a strategy candlestick chart"></div>
+    <section class="trend-pivot-panel" id="trend-pivot-panel">
+      <div class="panel-head"><div><h2 id="trend-pivot-title">Pivot outright</h2><p id="trend-pivot-status"></p></div></div>
+      <div class="chart-shell" id="trend-pivot-plot"></div>
+    </section>
+  </section>`;
+  const field = id => main.querySelector(`#trend-${id}`);
+  const market = field('market'), product = field('strategy'), delivery = field('delivery');
+  const windowField = field('window'), pivotField = field('pivot'), plot = field('chart'), legend = field('legend');
+  const interval = field('interval'), refresh = field('refresh'), pivotPlot = field('pivot-plot');
+  const pivotPanel = field('pivot-panel'), pivotTitle = field('pivot-title'), pivotStatus = field('pivot-status');
+  const status = field('status'), strategyTitle = field('strategy-title');
+  const tickDate = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+  const timeLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const noQuote = () => null;
+  const tradeCache = new Map();
+  let book, today, history, strategies, scoped, scope, rendered, pending;
+  let revision = 0, disposed = false, selectedStrategy;
+
+  function options(field, choices, preferred) {
+    const next = JSON.stringify(choices);
+    if (field.dataset.options === next) return;
+    const previous = field.value;
+    field.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+    if (choices.some(([value]) => String(value) === previous)) field.value = previous;
+    else if (preferred !== undefined) field.value = String(preferred);
+    field.dataset.options = next;
+  }
+
+  function setup() {
+    const nextBook = getBook(), nextDay = londonDay();
+    if (book !== nextBook || today !== nextDay) {
+      book = nextBook;
+      today = nextDay;
+      history = historicalPercentiles(book, today, 30);
+      scoped = rendered = undefined;
+    }
+    strategies ??= getStrategies();
+    if (!scoped || scope !== market.value) {
+      scope = market.value;
+      const isIntermarket = scope === 'intermarket';
+      scoped = strategies.flatMap((strategy, index) => {
+        const marketIds = new Set(strategy.legs.map(leg => leg.market));
+        const marketRelative = marketIds.has('same');
+        if (marketRelative ? isIntermarket : isIntermarket ? marketIds.size < 2 : marketIds.size !== 1 || !marketIds.has(scope)) return [];
+        return [{
+          strategy, market: marketRelative ? scope : 'intermarket', index,
+          fixed: strategy.legs.every(leg => leg.delivery != null),
+          deliveries: strategyStarts(book, strategy, { cadence: 'quarterly' }, marketRelative ? scope : 'intermarket'),
+        }];
+      });
+      options(product, [['all', 'All quarterly strategies'], ...scoped.map(({ strategy }) => [strategy.key, strategy.name])]);
+    }
+    return product.value === 'all' ? scoped : scoped.filter(({ strategy }) => strategy.key === product.value);
+  }
+
+  function pivotFor(items, asOf) {
+    const preferred = scope === 'intermarket' ? [...new Set(items.flatMap(({ strategy }) => strategy.legs.map(leg => leg.market)))] : [scope];
+    const contracts = markets.filter(({ id }) => preferred.includes(id)).flatMap(({ id, name }) =>
+      curveStarts(book, [id], 'out', 0, {}).map(start => ({ id, start, key: `${id}/${start}`, label: `${name} ${monthLabel(start)}` })));
+    options(pivotField, [['low', 'Auto · Pivot low'], ['high', 'Auto · Next peak'], ['off', 'Off'],
+      ...contracts.map(({ key, label }) => [key, label])]);
+    const picked = pivotField.value;
+    if (picked === 'off') return { message: 'Pivot overlay off' };
+    if (picked === 'low' || picked === 'high') {
+      const feed = getFeed();
+      const find = list => preferred.map(id => list.find(choice => choice.id === id && choice.kind === picked)).find(Boolean);
+      const live = find(outrightPivotChoices(book, feed, preferred));
+      if (live) return { ...live, message: 'Pivot identified from live quotes' };
+      const prior = Number.isFinite(asOf) ? find(outrightPivotChoices(book, feed, preferred, asOf)) : undefined;
+      if (prior) return { ...prior, message: `Pivot identified from the ${dateText(asOf)} close` };
+      return { message: `No confirmed ${picked === 'low' ? 'pivot low' : 'next peak'}. Choose an outright to overlay.` };
+    }
+    const selected = contracts.find(({ key }) => key === picked);
+    if (!selected) return {};
+    return selected;
+  }
+
+  function ensureTrades(entries, bucket, day, force) {
+    const plan = JSON.stringify(entries.map(item => item.key));
+    if (pending?.plan !== plan) {
+      pending?.controller.abort();
+      pending = undefined;
+    }
+    if (pending) return;
+    const now = Date.now();
+    const needed = entries.filter(item => force || now - (tradeCache.get(item.key)?.at ?? 0) >= 120_000);
+    if (!needed.length) return;
+    const controller = new AbortController();
+    pending = { plan, controller };
+    quarterlyTrades(needed, bucket, day, controller.signal).then(results => {
+      if (controller.signal.aborted || disposed) return;
+      for (const [key, record] of results) {
+        const previous = tradeCache.get(key);
+        const usable = record.warnings.length && !record.rows.size && previous?.rows.size
+          ? { ...previous, warnings: record.warnings } : record;
+        tradeCache.delete(key);
+        tradeCache.set(key, { ...usable, at: Date.now() });
+      }
+      while (tradeCache.size > 180) tradeCache.delete(tradeCache.keys().next().value);
+    }).catch(error => {
+      if (!controller.signal.aborted && !disposed) {
+        for (const { key } of needed) tradeCache.set(key, {
+          ...tradeCache.get(key), at: Date.now(), warnings: [error.message],
+        });
+      }
+    }).finally(() => {
+      if (pending?.controller !== controller || disposed) return;
+      pending = undefined;
+      revision++;
+      update();
+    });
+  }
+
+  function update(force = false) {
+    const items = setup();
+    const end = today - 1, first = today - Number(windowField.value);
+    const rowsFor = (item, start) => history.strategyRows(item.strategy, item.market, start, noQuote, true);
+    const starts = [...new Set(items.filter(item => !item.fixed).flatMap(item => item.deliveries))];
+    const fixedOnly = !starts.length;
+    if (fixedOnly) starts.push(...new Set(items.flatMap(item => item.deliveries)));
+    starts.sort((a, b) => a - b);
+    const preferred = !fixedOnly && !starts.includes(Number(delivery.value))
+      ? starts.find(start => items.every(item => item.fixed ||
+        (item.deliveries.includes(start) && rowsFor(item, start).some(([day]) => day >= first && day <= end))))
+      : undefined;
+    options(delivery, starts.map(start => [start, monthLabel(start)]), preferred);
+    delivery.disabled = starts.length < 2;
+    const start = Number(delivery.value);
+    const asOf = book.closeDays.findLast(day => day <= end);
+    const active = items.filter(item => item.deliveries.includes(start) || (!fixedOnly && item.fixed && item.deliveries.length));
+    const pivot = pivotFor(active, asOf);
+    const tradeDay = Math.floor(Date.now() / dayMs);
+    const cutoff = (tradeDay + 1 - Number(windowField.value)) * dayMs;
+    const bucket = interval.value;
+    const cacheKey = (legs, outrights, isPivot = false) => JSON.stringify([tradeDay, bucket, legs, outrights, isPivot]);
+    const candidates = active.map(({ strategy, market, index, fixed, deliveries }) => {
+      const anchor = fixed ? deliveries[0] : start;
+      const label = fixed ? `${strategy.name} · ${monthLabel(anchor)}` : strategy.name;
+      const { legs, outrights } = getTarget(strategy, market, anchor);
+      return { id: `compare-${index % 10}`, strategyKey: strategy.key, label,
+        legs, outrights, key: cacheKey(legs, outrights),
+        implied: legs.some(order => order[1] === 'out') && strategy.legs.some(leg => leg.family !== 'out') };
+    });
+    const pivotLegs = pivot.key ? [[pivot.id, 'out', pivot.start, 0, 1]] : undefined;
+    const pivotItem = pivotLegs && { key: cacheKey(pivotLegs, undefined, true), legs: pivotLegs, pivot: true };
+    const entries = [...new Map([...candidates, ...(pivotItem ? [pivotItem] : [])].map(item => [item.key, item])).values()];
+    ensureTrades(entries, bucket, tradeDay, force);
+    const signature = JSON.stringify([today, revision, cutoff, scope, product.value, start, bucket, pivotField.value,
+      pivot.key, pivot.message, Boolean(pending), selectedStrategy]);
+    if (signature === rendered) return;
+    rendered = signature;
+    refresh.disabled = Boolean(pending) || !entries.length;
+    const recordFor = item => tradeCache.get(item?.key);
+    const within = record => new Map([...(record?.rows ?? [])].filter(([stamp]) => stamp >= cutoff));
+    for (const line of candidates) {
+      const record = recordFor(line);
+      line.rows = within(record);
+      line.implied = record?.implied;
+    }
+    const selected = candidates.find(line => line.strategyKey === selectedStrategy && line.rows.size)
+      ?? candidates.find(line => line.rows.size);
+    const stamps = selected ? [...selected.rows.keys()].sort((a, b) => a - b) : [];
+    const label = selected ? `${selected.label}${selected.implied ? ' · outright-implied' : ''}` : 'Strategy';
+    const warnings = [...new Set(candidates.flatMap(line => recordFor(line)?.warnings ?? []))];
+    const resolution = bucket === '1h' ? 'Hourly' : '10-minute';
+    const count = candidates.filter(line => line.rows.size).length;
+    const detail = [`${resolution} trades · ${dateText(cutoff / dayMs)} – ${dateText(tradeDay)} UTC`,
+      `${count} of ${items.length} strategies with candles`, pending ? 'Loading QuantHub trades…' : '', ...warnings].filter(Boolean).join(' · ');
+    if (status.textContent !== detail) status.textContent = detail;
+    const formatTime = stamp => `${timeLabel.format(stamp)} UTC`;
+    const chartOptions = { connectGaps: true, describe: formatTime, tickLabel: stamp => tickDate.format(stamp) };
+    const candleInterval = bucket === '1h' ? 3_600_000 : 600_000;
+    strategyTitle.textContent = `${label} · OHLC`;
+    showChart(plot, {
+      ...chartOptions, starts: stamps, unit: 'bp', label: `${label} intraday candlesticks`,
+      candleInterval, xRange: stamps.length ? [stamps[0] - candleInterval / 2, stamps.at(-1) + candleInterval / 2] : undefined,
+      series: selected ? [{ id: selected.id, label, points: stamps.map(stamp => selected.rows.get(stamp)) }] : [],
+      empty: pending ? 'Loading QuantHub strategy candles…' : 'No matching QuantHub trades for these strategies and delivery.',
+    });
+    pivotPanel.hidden = pivotField.value === 'off';
+    if (!pivotPanel.hidden) {
+      const record = recordFor(pivotItem);
+      const rows = within(record);
+      const times = [...rows.keys()].sort((a, b) => a - b);
+      pivotTitle.textContent = pivot.label || 'Pivot outright';
+      pivotStatus.textContent = [pivot.message, ...(record?.warnings ?? [])].filter(Boolean).join(' · ');
+      showChart(pivotPlot, {
+        ...chartOptions, starts: times, unit: 'price', label: `${pivotTitle.textContent} intraday trade prices`,
+        series: [{ id: 'pivot', label: pivotTitle.textContent, points: times.map(stamp => rows.get(stamp)) }],
+        empty: pivot.key && pending ? 'Loading QuantHub outright trades…' :
+          pivot.key ? 'No QuantHub trades for this contract in the selected window.' : 'Choose a pivot outright in the toolbar.',
+      });
+    }
+    const markup = candidates.map(line => `<button type="button" data-trend-line="${escape(line.strategyKey)}" aria-pressed="${line === selected}"${line.rows.size ? '' : ' disabled title="No candles in this window"'}>
+      ${escape(line.label)}${line.implied ? ' · outright-implied' : ''}</button>`).join('');
+    if (legend.dataset.entries !== markup) {
+      const focused = document.activeElement?.dataset.trendLine;
+      legend.innerHTML = markup;
+      legend.dataset.entries = markup;
+      if (focused) legend.querySelector(`[data-trend-line="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  for (const control of [market, product, delivery, windowField, interval, pivotField]) control.addEventListener('change', () => {
+    if (control === market || control === product) selectedStrategy = undefined;
+    if (control === market) {
+      delivery.selectedIndex = -1;
+      delete delivery.dataset.options;
+    }
+    update();
+  });
+  refresh.addEventListener('click', () => update(true));
+  legend.addEventListener('click', event => {
+    const key = event.target.closest('[data-trend-line]')?.dataset.trendLine;
+    if (!key) return;
+    selectedStrategy = key;
+    update();
+  });
+  update();
+  main.scrollTop = 0;
+  return {
+    update,
+    invalidate() { strategies = scoped = rendered = undefined; update(); },
+    dispose() { disposed = true; pending?.controller.abort(); },
+  };
+}
 
 export function matchPackageLots(leftBpv, rightBpv, maxLots, tolerance) {
   if (!Number.isFinite(leftBpv) || leftBpv <= 0 || !Number.isFinite(rightBpv) || rightBpv <= 0) return null;

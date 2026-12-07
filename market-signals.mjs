@@ -1,5 +1,5 @@
-import { curveStarts, historicalCloseReader, liveBoardReader, londonDay, markets,
-  monthLabel, readStrategy, strategyLegArgs, strategyStarts, strategySeries, typeLabel } from './curve-engine.mjs';
+import { closeMoments, closeZScore, closingRanges, compareHistoricalClose, curveStarts, historicalCloseReader, historicalPercentiles, liveBoardReader, londonDay, markets,
+  currentMonth, minimumPercentileDays, monthLabel, percentileRank, readStrategy, strategyLegArgs, strategyRangeWindows, strategyStarts, strategySeries, typeLabel } from './curve-engine.mjs';
 import { formatValue, showChart } from './chart.mjs';
 
 const dayMs = 86_400_000;
@@ -7,6 +7,468 @@ const dateName = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', dateStyle: 
 const date = day => Number.isFinite(day) ? dateName.format(day * dayMs) : '—';
 const unit = (value, suffix = 'bp') => Number.isFinite(value) ? `${formatValue(value, 'bp', true)} ${suffix}` : '—';
 const esc = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+const heatmapWindow = 560;
+const sessionHistory = 30;
+const lowBand = 20;
+const highBand = 80;
+const isoSession = day => new Date(day * dayMs).toISOString().slice(0, 10);
+const utcClock = stamp => new Date(stamp).toISOString().slice(11, 16);
+const shortDay = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+const heatmapBucket = (start, front, fixed) => fixed ? 'Fixed delivery' :
+  start < front + 12 ? 'Front' : start < front + 24 ? 'Belly' : 'Back';
+
+function closeBaseline(closes, asOf, lookback) {
+  return closes.filter(([day]) => day >= asOf - lookback && day < asOf);
+}
+
+function heatmapMark(level, baseline) {
+  return { level, rank: baseline.length >= minimumPercentileDays ? percentileRank(level, baseline) : null, count: baseline.length };
+}
+
+function rankCell(mark, prior, { start, day, stamp, market, live = false }) {
+  const flag = live ? ' heatmap-live' : '';
+  const { rank, level, count } = mark ?? {};
+  const roundedRank = Number.isFinite(rank) ? Math.round(rank * 10) / 10 : null;
+  const direction = rank >= highBand ? ' heat-up heat-high' : Number.isFinite(rank) && rank <= lowBand ? ' heat-down heat-high'
+    : rank >= 60 ? ' heat-up' : Number.isFinite(rank) && rank <= 40 ? ' heat-down' : '';
+  const delta = Number.isFinite(rank) && Number.isFinite(prior?.rank) ? Number((rank - prior.rank).toFixed(1)) : null;
+  const change = delta === null ? '' : `<small>${delta > 0 ? '+' : ''}${delta} pp</small>`;
+  const value = roundedRank === null ? '—' : `${roundedRank}%`;
+  const when = live ? 'live' : `${date(day)}${stamp === undefined ? '' : ` at ${utcClock(stamp)} UTC`}`;
+  const detail = Number.isFinite(level) ? `${unit(level)} · ${count} prior daily closes${roundedRank === null ? ` · Need at least ${minimumPercentileDays} closes` : ''}` : 'No observation';
+  return `<td class="heatmap-cell${flag}${direction}"><button type="button" data-heatmap-open="${start}/${day}/${stamp ?? ''}/${market}" class="heatmap-cell-button"
+    title="${detail} · Open percentile chart" aria-label="${esc(`Open percentile chart for ${monthLabel(start)}, ${market}, ${when}${roundedRank === null ? '' : `, ${value}`}`)}"><strong>${value}</strong>${change}</button></td>`;
+}
+
+function firstExtreme(marks, threshold, hit) {
+  let previous;
+  for (const [time, { rank }] of marks) {
+    if (!Number.isFinite(rank)) continue;
+    if (hit(rank, threshold)) {
+      if (previous === undefined) return `Already at ${utcClock(time)}`;
+      if (!hit(previous, threshold)) return utcClock(time);
+    }
+    previous = rank;
+  }
+  return '—';
+}
+
+function intradayRanks(data, orders, history, day, lookback) {
+  return orders.map((recipe, index) => {
+    const legs = recipe.map(([market, family, delivery, tenor, weight]) => ({ market, family, delivery, tenor, weight }));
+    const closes = history.strategyRows({ legs }, 'intermarket', 0, () => null);
+    const baseline = closeBaseline(closes, day, lookback);
+    const bars = (data.series[index] ?? []).filter(([stamp]) => Math.floor(stamp / dayMs) === day);
+    return new Map(bars.map(([stamp, , , , close]) => [stamp, heatmapMark(close, baseline)]));
+  });
+}
+
+function rankTimes(byMarket) {
+  return [...new Set(byMarket.flatMap(marks => [...marks.keys()]))].sort((a, b) => a - b);
+}
+
+function crossingTable(series, byMarket) {
+  const rows = series.map(({ name }, index) => {
+    const marks = [...byMarket[index]].sort(([left], [right]) => left - right);
+    const high = firstExtreme(marks, highBand, (rank, band) => rank >= band);
+    const low = firstExtreme(marks, lowBand, (rank, band) => rank <= band);
+    return `<tr><th scope="row">${esc(name)}</th><td>${high}</td><td>${low}</td></tr>`;
+  });
+  return `<div class="table-scroll"><table class="heatmap-crossings">
+    <caption>First observed band entry · UTC</caption><thead><tr><th scope="col">Market</th>
+    <th scope="col">Top 20%</th><th scope="col">Bottom 20%</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+
+export function mountPercentileHeatmap(main, { getBook, getFeed, getGroups, getOrders }) {
+  main.innerHTML = `<section class="panel percentile-heatmap">
+    <div class="panel-head wrap"><div><h2>Percentile Heatmap</h2>
+      <p id="heatmap-coverage">QuantHub daily history</p></div>
+      <div class="price-key"><span><i class="heat-down heat-high"></i>Bottom 20%</span>
+      <span><i class="heat-up heat-high"></i>Top 20%</span></div></div>
+    <div class="toolbar">
+      <label class="input-label">Strategy <select id="heatmap-strategy"></select></label>
+      <label class="input-label">Market <select id="heatmap-market"></select></label>
+      <label class="input-label">View <select id="heatmap-view"><option value="daily">Daily</option><option value="intraday">Intraday</option></select></label>
+      <label class="input-label">Lookback <select id="heatmap-window">${[30, 60, 240, heatmapWindow].map(days =>
+        `<option value="${days}"${days === 240 ? ' selected' : ''}>${days} days</option>`).join('')}</select></label>
+      <label class="input-label" id="heatmap-sessions-label">Sessions <select id="heatmap-sessions"><option>5</option><option selected>10</option><option>20</option></select></label>
+      <label class="input-label" id="heatmap-bucket-label">Curve <select id="heatmap-bucket">
+        <option value="all">All deliveries</option><option>Front</option><option>Belly</option><option>Back</option></select></label>
+      <div class="control-group" id="heatmap-intraday" hidden>
+        <label class="input-label">Delivery <select id="heatmap-delivery"></select></label>
+        <label class="input-label">Session (UTC) <input id="heatmap-day" type="date" required></label>
+        <label class="input-label">Interval <select id="heatmap-interval"><option value="10m">10 min</option><option value="1h">1 hour</option></select></label>
+        <button type="button" class="button small" id="heatmap-refresh">Refresh intraday</button>
+      </div>
+    </div>
+    <p id="heatmap-note" class="heatmap-note"></p>
+    <p id="heatmap-status" class="heatmap-note heatmap-status" role="status" hidden></p>
+    <div id="heatmap-results"></div>
+  </section>
+  <dialog id="heatmap-chart-dialog" class="heatmap-chart-dialog" aria-labelledby="heatmap-chart-title">
+    <div class="dialog-head"><div><h2 id="heatmap-chart-title"></h2><p id="heatmap-chart-context"></p></div>
+      <form method="dialog"><button type="submit" class="icon-button" aria-label="Close percentile chart">×</button></form>
+    </div>
+    <div class="control-group">
+      <label class="input-label">Chart session (UTC) <input id="heatmap-chart-day" type="date" required></label>
+      <label class="input-label">Chart interval <select id="heatmap-chart-interval"><option value="10m">10 min</option><option value="1h">1 hour</option></select></label>
+      <button type="button" class="button small" id="heatmap-chart-refresh">Refresh chart</button>
+    </div>
+    <div id="heatmap-chart-legend" class="price-curve-legend chart-legend" role="group" aria-label="Market lines"></div>
+    <p id="heatmap-chart-status" class="heatmap-note" role="status" hidden></p>
+    <div id="heatmap-chart-plot" class="chart-shell" hidden></div>
+    <div id="heatmap-chart-crossings"></div>
+  </dialog>`;
+  const field = id => main.querySelector(`#heatmap-${id}`);
+  const product = field('strategy'), market = field('market'), view = field('view'), windowField = field('window');
+  const sessionField = field('sessions'), bucketField = field('bucket'), delivery = field('delivery'), dateField = field('day'), interval = field('interval');
+  const refresh = field('refresh'), results = field('results'), status = field('status');
+  const dialog = field('chart-dialog'), chartDay = field('chart-day'), chartInterval = field('chart-interval');
+  const chartRefresh = field('chart-refresh'), legend = field('chart-legend'), plot = field('chart-plot');
+  const chartStatus = field('chart-status'), crossings = field('chart-crossings');
+  const cache = new Map(), dailyRanks = new WeakMap();
+  let book, history, today, choices, model, request, currentQuery, previousGrid;
+  let chartSelection, chartRequest;
+  const setOptions = (select, html, preferred) => {
+    const value = select.value;
+    select.innerHTML = html;
+    if ([...select.options].some(option => option.value === value)) select.value = value;
+    else if (preferred !== undefined && [...select.options].some(option => option.value === preferred)) select.value = preferred;
+  };
+
+  function setup() {
+    const nextBook = getBook(), nextDay = Math.max(londonDay(), Math.floor(Date.now() / dayMs));
+    if (book !== nextBook || today !== nextDay) {
+      book = nextBook;
+      today = nextDay;
+      history = historicalPercentiles(book, today + 1, heatmapWindow + sessionHistory + 1);
+    }
+    if (!choices) {
+      const groups = getGroups().filter(([, items]) => items.length);
+      choices = new Map(groups.flatMap(([, items]) => items.map(strategy => [strategy.key, strategy])));
+      setOptions(product, groups.map(([label, items]) => `<optgroup label="${esc(label)}">${items.map(strategy =>
+        `<option value="${esc(strategy.key)}">${esc(strategy.name)}</option>`).join('')}</optgroup>`).join(''), 'spread/3');
+    }
+    const strategy = choices.get(product.value);
+    const utcDay = Math.floor(Date.now() / dayMs);
+    dateField.min = isoSession(utcDay - sessionHistory);
+    dateField.max = isoSession(utcDay);
+    if (!dateField.value || !dateField.validity.valid) dateField.value = dateField.max;
+    if (!strategy) return null;
+    if (model?.book !== book || model?.strategy !== strategy || model?.today !== today) {
+      const fixed = strategy.legs.every(leg => leg.delivery != null);
+      const front = currentMonth() + (2 - currentMonth() % 3);
+      const starts = strategyStarts(book, strategy, { cadence: 'quarterly' }).sort((a, b) => a - b);
+      const series = strategySeries(strategy);
+      setOptions(market, (series.length > 1 ? '<option value="all">All three markets</option>' : '') + series.map(({ id, name }) =>
+        `<option value="${id}">${esc(name)}</option>`).join(''));
+      const bucket = start => heatmapBucket(start, front, fixed);
+      setOptions(delivery, starts.map(start => `<option value="${start}">${monthLabel(start)} · ${bucket(start)}</option>`).join(''));
+      model = { book, strategy, today, starts, series, bucket };
+    }
+    return { ...model, series: model.series.filter(({ id }) => market.value === 'all' || market.value === id), lookback: Number(windowField.value) };
+  }
+
+  function table(columns, rows, live = false) {
+    return `<div class="table-scroll heatmap-scroll" tabindex="0" role="region" aria-label="Percentile heatmap grid"><table class="heatmap-grid" aria-label="Strategy percentiles">
+      <thead><tr><th scope="col">Delivery</th><th scope="col">Market</th>${live ? '<th scope="col" class="heatmap-live">Live</th>' : ''}${columns.map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
+      ${rows.map(group => `<tbody><tr class="heatmap-band"><th scope="rowgroup" colspan="${columns.length + 2 + Number(live)}">${group.bucket}</th></tr>${group.rows.join('')}</tbody>`).join('')}
+    </table></div>`;
+  }
+
+  function daily({ strategy, starts, series, bucket, lookback }) {
+    const sessionDay = londonDay();
+    const sessions = book.closeDays.filter(day => day < sessionDay).slice(-Number(sessionField.value));
+    const feed = getFeed();
+    const reader = liveBoardReader(book, feed.quotes);
+    const sessionKey = [lookback, ...sessions].join('/');
+    const groups = new Map();
+    bucketField.disabled = strategy.legs.every(leg => leg.delivery != null);
+    for (const start of starts) {
+      const group = bucket(start);
+      if (!bucketField.disabled && bucketField.value !== 'all' && bucketField.value !== group) continue;
+      if (!groups.has(group)) groups.set(group, []);
+      for (const { id, name } of series) {
+        const closes = history.strategyRows(strategy, id, start, reader, true);
+        let daily = dailyRanks.get(closes);
+        if (daily?.key !== sessionKey) {
+          const levels = new Map(closes);
+          daily = { key: sessionKey, marks: sessions.map(day => heatmapMark(levels.get(day), closeBaseline(closes, day, lookback))) };
+          dailyRanks.set(closes, daily);
+        }
+        const { marks } = daily;
+        const live = feed.state === 'connected' ? readStrategy(strategy, id, start, reader) : null;
+        const current = heatmapMark(live?.value, closeBaseline(closes, sessionDay, lookback));
+        const cell = { start, market: name };
+        groups.get(group).push(`<tr><th scope="row">${monthLabel(start)}</th><td>${esc(name)}</td>
+          ${rankCell(current, marks.at(-1), { ...cell, day: Math.floor(Date.now() / dayMs), live: true })}
+          ${marks.map((mark, i) => rankCell(mark, marks[i - 1], { ...cell, day: sessions[i] })).reverse().join('')}</tr>`);
+      }
+    }
+    status.hidden = Boolean(groups.size && (sessions.length || feed.state === 'connected'));
+    status.textContent = groups.size ? 'No published closes or connected live quotes.' :
+      starts.length ? 'No deliveries in this curve section for the selected strategy.' : 'No quarterly deliveries are available for this strategy.';
+    const grid = groups.size ? table(sessions.map(day => shortDay.format(day * dayMs)).reverse(),
+      [...groups].map(([bucket, rows]) => ({ bucket, rows })), true) : '';
+    if (grid === previousGrid) return;
+    const oldScroll = results.querySelector('.heatmap-scroll');
+    const focusedCell = results.contains(document.activeElement) ? document.activeElement.dataset.heatmapOpen : undefined;
+    results.innerHTML = grid;
+    previousGrid = grid;
+    const scroll = results.querySelector('.heatmap-scroll');
+    if (scroll && oldScroll) {
+      scroll.scrollTop = oldScroll.scrollTop;
+      scroll.scrollLeft = oldScroll.scrollLeft;
+    }
+    if (focusedCell) focusCell(focusedCell);
+  }
+
+  function intraday(data, selection, orders) {
+    const { series, bucket, lookback } = selection;
+    const start = Number(delivery.value), day = Date.parse(dateField.value) / dayMs;
+    const byMarket = intradayRanks(data, orders, history, day, lookback);
+    const times = rankTimes(byMarket);
+    const warnings = data.warnings ?? [];
+    status.hidden = Boolean(times.length && !warnings.length);
+    status.textContent = warnings.join(' · ') || (times.length ? '' : 'No matching QuantHub bars for this session. Try another date or delivery.');
+    if (!times.length) { results.innerHTML = ''; return; }
+    const rows = series.map(({ name }, index) => `<tr><th scope="row">${monthLabel(start)}</th><td>${esc(name)}</td>
+      ${times.map(stamp => rankCell(byMarket[index].get(stamp), null, { start, day, stamp, market: name })).join('')}</tr>`);
+    const focusedCell = results.contains(document.activeElement) ? document.activeElement.dataset.heatmapOpen : undefined;
+    results.innerHTML = crossingTable(series, byMarket) + table(times.map(utcClock), [{ bucket: bucket(start), rows }]);
+    if (focusedCell) focusCell(focusedCell);
+  }
+
+  const barQuery = (interval, session, orders) => new URLSearchParams({
+    interval, from: session, through: session, legs: JSON.stringify(orders),
+  });
+
+  async function fetchBars(params, signal) {
+    const response = await fetch(`/api/structure-bars?${params}`, { signal });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || data.warnings?.join(' · ') || `HTTP ${response.status}`);
+    if (!data.warnings?.length && data.series.some(rows => rows.length)) {
+      if (cache.size >= 24) cache.delete(cache.keys().next().value);
+      cache.set(params.toString(), { at: Date.now(), data });
+    }
+    return data;
+  }
+
+  function cachedBars(params) {
+    const cached = cache.get(params.toString());
+    if (cached && (params.get('from') !== dateField.max || Date.now() - cached.at < 60_000)) return cached.data;
+  }
+
+  async function update(force = false) {
+    const previousHistory = history;
+    const selection = setup();
+    const isIntraday = view.value === 'intraday';
+    field('intraday').hidden = !isIntraday;
+    field('sessions-label').hidden = isIntraday;
+    field('bucket-label').hidden = isIntraday;
+    field('coverage').textContent = `QuantHub daily closes through ${date(history.latest)}`;
+    field('note').textContent = isIntraday
+      ? 'UTC bar start times · Select any cell to compare market lines.'
+      : 'Front Q1–Q4 · Belly Q5–Q8 · Back Q9+ · Changes are in percentile points. Select a cell to open its intraday chart.';
+    if (!isIntraday || !selection?.starts.length) {
+      request?.abort();
+      request = currentQuery = undefined;
+      refresh.disabled = false;
+      if (!isIntraday && selection) daily(selection);
+      else {
+        results.innerHTML = '';
+        previousGrid = undefined;
+        status.hidden = false;
+        status.textContent = 'No quarterly deliveries are available for this strategy.';
+      }
+      return;
+    }
+    previousGrid = undefined;
+    const { strategy, series, lookback } = selection;
+    const orders = series.map(({ id }) => getOrders(strategy, id, Number(delivery.value)));
+    const params = barQuery(interval.value, dateField.value, orders);
+    const renderKey = JSON.stringify([params.toString(), lookback]);
+    if (!force && currentQuery === renderKey && (history === previousHistory || request)) return;
+    currentQuery = renderKey;
+    request?.abort();
+    request = undefined;
+    const cached = !force && cachedBars(params);
+    if (cached) {
+      refresh.disabled = false;
+      intraday(cached, selection, orders);
+      return;
+    }
+    const controller = new AbortController();
+    request = controller;
+    results.innerHTML = '';
+    status.hidden = false;
+    status.textContent = 'Loading QuantHub intraday bars…';
+    refresh.disabled = true;
+    try {
+      const data = await fetchBars(params, controller.signal);
+      if (request !== controller) return;
+      intraday(data, selection, orders);
+    } catch (error) {
+      if (request === controller) status.textContent = `Could not load intraday bars. ${error.message}`;
+    } finally {
+      if (request === controller) {
+        request = undefined;
+        refresh.disabled = false;
+      }
+    }
+  }
+
+  function focusCell(key) {
+    results.querySelector(`[data-heatmap-open="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  }
+
+  function renderChart() {
+    const { start, strategy, series, data, marks, day, stamp, clickedInterval } = chartSelection;
+    if (!data) return;
+    const starts = rankTimes(marks);
+    const shown = series.map((line, index) => ({ ...line, ranks: marks[index] }))
+      .filter(line => !chartSelection.hidden.has(line.id));
+    const lines = shown.map(line => ({ ...line, label: line.name, points: starts.map(time => ({ value: line.ranks.get(time)?.rank })) }));
+    const message = data.warnings?.join(' · ') || (starts.length ? '' : 'No matching QuantHub bars for this session. Try another date.');
+    chartStatus.textContent = message;
+    chartStatus.hidden = !message;
+    plot.hidden = !starts.length;
+    if (!starts.length) { crossings.innerHTML = ''; return; }
+    const pinned = clickedInterval === chartInterval.value && stamp !== undefined && Math.floor(stamp / dayMs) === day;
+    showChart(plot, {
+      label: `${strategy.name} · ${monthLabel(start)} · Intraday percentile`,
+      starts, series: lines, unit: '%', axisTitle: 'Percentile', yRange: [0, 100], connectGaps: true,
+      selectedStart: pinned ? stamp : undefined, tickLabel: utcClock, describe: time => `${utcClock(time)} UTC`,
+      sigmaPreference: { enabled: false },
+      empty: shown.length ? 'No percentile ranks for the visible markets in this session.' : 'Turn on a market to show its percentile.',
+    });
+    crossings.innerHTML = shown.length ? crossingTable(shown, shown.map(line => line.ranks)) : '';
+  }
+
+  async function loadChart(force = false) {
+    chartRequest?.abort();
+    chartRequest = undefined;
+    const selection = chartSelection;
+    if (!chartDay.validity.valid || !chartDay.value) {
+      selection.data = undefined;
+      selection.key = undefined;
+      plot.hidden = true;
+      crossings.innerHTML = '';
+      chartStatus.textContent = 'Select a valid UTC session.';
+      chartStatus.hidden = false;
+      chartRefresh.disabled = false;
+      return;
+    }
+    const params = barQuery(chartInterval.value, chartDay.value, selection.orders);
+    const day = Date.parse(chartDay.value) / dayMs;
+    const key = params.toString();
+    const cached = !force && cachedBars(params);
+    const show = data => {
+      Object.assign(selection, { data, day, key, marks: intradayRanks(data, selection.orders, history, day, selection.lookback) });
+      renderChart();
+    };
+    if (cached) {
+      chartRefresh.disabled = false;
+      show(cached);
+      return;
+    }
+    if (selection.key !== key) {
+      selection.data = undefined;
+      plot.hidden = true;
+      crossings.innerHTML = '';
+    }
+    const controller = new AbortController();
+    chartRequest = controller;
+    chartStatus.hidden = false;
+    chartStatus.textContent = selection.data ? 'Refreshing QuantHub intraday bars…' : 'Loading QuantHub intraday bars…';
+    chartRefresh.disabled = true;
+    try {
+      const data = await fetchBars(params, controller.signal);
+      if (chartRequest === controller) show(data);
+    } catch (error) {
+      if (chartRequest === controller) {
+        chartStatus.hidden = false;
+        chartStatus.textContent = `Could not load intraday bars. ${error.message}`;
+      }
+    } finally {
+      if (chartRequest === controller) {
+        chartRequest = undefined;
+        chartRefresh.disabled = false;
+      }
+    }
+  }
+
+  results.addEventListener('click', event => {
+    const button = event.target.closest('[data-heatmap-open]');
+    if (!button || !model) return;
+    const [delivery, session, timestamp] = button.dataset.heatmapOpen.split('/');
+    const start = Number(delivery), day = Number(session);
+    const { strategy, series } = model;
+    chartSelection = {
+      start, strategy, series, lookback: Number(windowField.value),
+      stamp: timestamp ? Number(timestamp) : undefined, clickedInterval: interval.value,
+      cell: button.dataset.heatmapOpen, hidden: new Set(),
+      orders: series.map(({ id }) => getOrders(strategy, id, start)),
+    };
+    field('chart-title').textContent = `${strategy.name} · ${monthLabel(start)}`;
+    field('chart-context').textContent = `Intraday percentiles against the prior ${chartSelection.lookback} days of daily closes`;
+    chartDay.min = isoSession(Math.min(day, Date.parse(dateField.min) / dayMs));
+    chartDay.max = dateField.max;
+    chartDay.value = isoSession(day);
+    chartInterval.value = interval.value;
+    plot.replaceChildren();
+    legend.innerHTML = series.map(({ id, name }) => `<button type="button" data-heatmap-line="${esc(id)}" aria-pressed="true">
+      <i class="legend-line ${esc(id)}" aria-hidden="true"></i>${esc(name)}</button>`).join('')
+      + '<span class="zoom-hint">Scroll to zoom · Double-click to reset</span>';
+    dialog.showModal();
+    loadChart();
+  });
+
+  legend.addEventListener('click', event => {
+    const button = event.target.closest('[data-heatmap-line]');
+    if (!button || !chartSelection) return;
+    const id = button.dataset.heatmapLine;
+    const off = button.getAttribute('aria-pressed') === 'true';
+    if (off) chartSelection.hidden.add(id);
+    else chartSelection.hidden.delete(id);
+    button.setAttribute('aria-pressed', String(!off));
+    renderChart();
+  });
+  chartDay.addEventListener('change', () => loadChart());
+  chartInterval.addEventListener('change', () => loadChart());
+  chartRefresh.addEventListener('click', () => loadChart(true));
+  dialog.addEventListener('close', () => {
+    chartRequest?.abort();
+    chartRequest = undefined;
+    if (chartSelection) focusCell(chartSelection.cell);
+    chartSelection = undefined;
+  });
+
+  for (const control of [product, market, view, windowField, sessionField, bucketField, delivery, dateField, interval]) {
+    control.addEventListener('change', () => update());
+  }
+  refresh.addEventListener('click', () => update(true));
+  const poll = setInterval(() => {
+    if (document.hidden) return;
+    if (dialog.open) {
+      if (!chartRequest && chartDay.value === chartDay.max) loadChart(true);
+    } else if (view.value === 'intraday' && !request && dateField.value === dateField.max) update(true);
+  }, 120_000);
+  update();
+  return {
+    update,
+    invalidate() { choices = undefined; currentQuery = undefined; update(); },
+    dispose() {
+      clearInterval(poll);
+      request?.abort();
+      chartRequest?.abort();
+      request = chartRequest = undefined;
+      chartSelection = undefined;
+      if (dialog.open) dialog.close();
+    },
+  };
+}
+
 const average = values => values.reduce((sum, value) => sum + value, 0) / values.length;
 const deviation = values => {
   if (values.length < 10) return null;
@@ -55,6 +517,313 @@ export function lagEvidence(leader, follower, lag) {
     : null;
   return { ...train, pairs: pairs.length, validation: validation.length, testCorrelation: fit(validation)?.correlation, hit,
     directional: directional.length };
+}
+
+export function quarterlyBreakoutPairs(points, minimumBreak, direction = 'all', oppositeOnly = false) {
+  const byStart = new Map(points.map(point => [point.start, point]));
+  const results = [];
+  for (const lead of points) {
+    if (!Number.isFinite(lead.value) || !lead.range || lead.range.count < minimumPercentileDays) continue;
+    const side = compareHistoricalClose(lead.value, lead.range.high) > 0 ? 'up'
+      : compareHistoricalClose(lead.value, lead.range.low) < 0 ? 'down' : '';
+    if (!side || (direction !== 'all' && direction !== side)) continue;
+    const sign = side === 'up' ? 1 : -1;
+    const boundary = side === 'up' ? 'high' : 'low';
+    const distance = sign * (lead.value - lead.range[boundary]);
+    if (compareHistoricalClose(distance, minimumBreak) < 0) continue;
+    for (const offset of [-3, 3]) {
+      const lag = byStart.get(lead.start + offset);
+      if (!Number.isFinite(lag?.value) || !lag.range || lag.range.count < minimumPercentileDays ||
+        compareHistoricalClose(lag.value, lag.range.low) < 0 || compareHistoricalClose(lag.value, lag.range.high) > 0) continue;
+      const lagMove = Number.isFinite(lag.previous) ? lag.value - lag.previous : null;
+      if (oppositeOnly && (lagMove === null || compareHistoricalClose(sign * lagMove, 0) >= 0)) continue;
+      results.push({ lead, lag, side, distance, offset, lagMove, boundary,
+        toBoundary: Math.max(0, sign * (lag.range[boundary] - lag.value)) });
+    }
+  }
+  return results;
+}
+
+export function breakoutPairHistory(leadCloses, lagCloses, today, window) {
+  const lag = new Map(lagCloses);
+  const rows = leadCloses.flatMap(([day, lead]) => {
+    const follower = lag.get(day);
+    return day >= today - window && day < today && Number.isFinite(lead) && Number.isFinite(follower)
+      ? [[day, lead, follower, lead - follower]] : [];
+  }).sort(([a], [b]) => a - b);
+  const changes = rows.slice(1).map(([, lead, follower], i) => [lead - rows[i][1], follower - rows[i][2]]);
+  return { rows, changes: changes.length, correlation: fit(changes)?.correlation ?? null };
+}
+
+export function breakoutGapStatistics(rows, today) {
+  const gaps = rows.map(([day, , , gap]) => [day, gap]);
+  const latest = gaps.at(-1);
+  return closingRanges(gaps, today).map(range => {
+    const sample = gaps.filter(([day]) => day >= today - range.days && day < today);
+    const prior = sample.at(-1) === latest ? sample.slice(0, -1) : sample;
+    return { ...range, liveMoments: closeMoments(sample), priorMoments: closeMoments(prior) };
+  });
+}
+
+export function mountQuarterlyBreakouts(main, { getBook, getFeed, getGroups, openCharts }) {
+  main.innerHTML = `<div class="page-header"><div class="page-title"><h1>Quarterly Breakouts</h1>
+    <p>Find spreads, flies, and structures where one delivery has broken its range and an adjacent delivery is still inside its own range.</p></div>
+    <div id="breakout-chart-controls" class="control-group" hidden>
+      <output aria-live="polite"></output>
+      <button type="button" class="button small" data-tile-charts>Tile charts</button>
+      <button type="button" class="button small" data-show-charts>Hide charts</button>
+    </div></div>
+    <section class="panel">
+      <div class="toolbar breakout-controls">
+        <label class="input-label">Range lookback <select name="window">${strategyRangeWindows.map(days => `<option value="${days}">${days} days</option>`).join('')}</select></label>
+        <label class="input-label">Market / pair <select name="market"></select></label>
+        <label class="input-label">Product group <select name="group"></select></label>
+        <label class="input-label">Breakout <select name="direction"><option value="all">Both directions</option><option value="up">Above range</option><option value="down">Below range</option></select></label>
+        <label class="input-label">Minimum break (bp) <input type="number" name="minimum" min="0" step="0.01" value="0.25" required></label>
+        <label class="check"><input type="checkbox" name="opposite"> Laggard moving opposite</label>
+      </div>
+      <p class="notice" id="breakout-status" role="status"></p>
+      <div id="breakout-results" class="table-scroll breakout-results"></div>
+    </section>
+    <dialog class="breakout-compare-dialog" aria-labelledby="breakout-compare-title">
+      <div class="dialog-head"><div><h2 id="breakout-compare-title"></h2><p data-breakout-context></p></div>
+        <form method="dialog"><button type="submit" class="icon-button" aria-label="Close breakout comparison">×</button></form>
+      </div>
+      <div class="control-group breakout-compare-actions">
+        <label class="input-label">History lookback <select name="compare-lookback">
+          ${strategyRangeWindows.map(days => `<option value="${days}">${days} days</option>`).join('')}
+        </select></label>
+        <button class="button small" type="button" data-breakout-candles>Open individual OHLC charts</button>
+        <span class="as-num" data-breakout-live-gap></span>
+      </div>
+      <div class="price-curve-legend chart-legend" aria-label="Chart lines">
+        <button type="button" data-breakout-line="lead" aria-pressed="true"><i class="legend-line SR3"></i><span></span></button>
+        <button type="button" data-breakout-line="lag" aria-pressed="true"><i class="legend-line SO3"></i><span></span></button>
+        <button type="button" data-breakout-gap-overlay aria-pressed="false"><i class="legend-line I"></i>Historical gap overlay</button>
+        <span class="zoom-hint">Scroll to zoom · Double-click to reset</span>
+      </div>
+      <div class="chart-shell breakout-pair-levels"></div>
+      <h3 class="breakout-gap-title">Historical gap</h3>
+      <p class="breakout-pair-summary" data-breakout-pair-summary></p>
+      <div class="table-scroll breakout-gap-stats" data-breakout-gap-stats></div>
+      <div class="chart-shell breakout-pair-gap"></div>
+    </dialog>`;
+  main.scrollTop = 0;
+  const controls = main.querySelector('.breakout-controls');
+  const fields = Object.fromEntries([...controls.querySelectorAll('select, input')].map(field => [field.name, field]));
+  const status = main.querySelector('#breakout-status');
+  const results = main.querySelector('#breakout-results');
+  const comparison = main.querySelector('.breakout-compare-dialog');
+  const compareLookback = comparison.querySelector('select');
+  const leadChart = comparison.querySelector('.breakout-pair-levels');
+  const gapChart = comparison.querySelector('.breakout-pair-gap');
+  const gapOverlay = comparison.querySelector('[data-breakout-gap-overlay]');
+  const gapStats = comparison.querySelector('[data-breakout-gap-stats]');
+  const lineButtons = [...comparison.querySelectorAll('[data-breakout-line]')];
+  const windows = new WeakMap();
+  let observedBook, groups, today, history, selection, candidates = [];
+
+  function showLiveGap(reader) {
+    if (!comparison.open || !selection) return;
+    const { group, lead, lag } = selection.candidate;
+    const level = point => reader ? readStrategy(group.strategy, group.id, point.start, reader)?.value : undefined;
+    const first = level(lead), second = level(lag);
+    const hasLive = Number.isFinite(first) && Number.isFinite(second);
+    const gap = hasLive ? first - second : selection.latestGap;
+    const live = comparison.querySelector('[data-breakout-live-gap]');
+    const text = hasLive ? `Live gap ${unit(gap)}`
+      : Number.isFinite(gap) ? `Last shared gap ${unit(gap)} · ${date(selection.latestDay)}` : 'Gap unavailable';
+    if (live.textContent !== text) live.textContent = text;
+    const markup = `<table aria-label="Leader minus laggard gap statistics">
+      <thead><tr><th scope="col">Lookback</th><th scope="col">Low (bp)</th><th scope="col">High (bp)</th>
+        <th scope="col">Gap z-score</th><th scope="col">Shared closes</th><th scope="col">Gap position</th></tr></thead>
+      <tbody>${selection.stats.map(range => {
+        const score = closeZScore(gap, hasLive ? range.liveMoments : range.priorMoments);
+        let position = '';
+        if (range.count >= minimumPercentileDays && Number.isFinite(gap)) {
+          const low = compareHistoricalClose(gap, range.low), high = compareHistoricalClose(gap, range.high);
+          position = low < 0 ? 'Below low' : high > 0 ? 'Above high' : low === 0 && high === 0 ? 'At both'
+            : low === 0 ? 'At low' : high === 0 ? 'At high' : 'Inside range';
+        }
+        return `<tr><th scope="row">${range.days} days</th>
+          <td class="as-num">${formatValue(range.low, 'bp')}</td><td class="as-num">${formatValue(range.high, 'bp')}</td>
+          <td class="as-num">${score === null ? '—' : `${formatValue(score, 'bp', true)}σ`}</td>
+          <td class="as-num">${range.count}</td>
+          <td class="${position && position !== 'Inside range' ? 'breakout-gap-extreme' : ''}">${position || '—'}</td></tr>`;
+      }).join('')}</tbody></table>`;
+    if (gapStats.dataset.markup !== markup) {
+      gapStats.innerHTML = markup;
+      gapStats.dataset.markup = markup;
+    }
+  }
+
+  function renderPair() {
+    const { lead, lag } = selection.candidate;
+    const window = Number(compareLookback.value);
+    const { rows, correlation, changes } = breakoutPairHistory(lead.closes, lag.closes, today, window);
+    const [leader, laggard] = [`Leader · ${monthLabel(lead.start)}`, `Laggard · ${monthLabel(lag.start)}`];
+    const starts = rows.map(([day]) => day);
+    const tickLabel = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: '2-digit' });
+    const base = { starts, unit: 'bp', describe: date, tickLabel: day => tickLabel.format(day * dayMs), sigmaBasis: 'shared daily closes' };
+    const visible = [
+      { id: 'SR3', label: leader, points: rows.map(([, value]) => ({ value })) },
+      { id: 'SO3', label: laggard, points: rows.map(([, , value]) => ({ value })) },
+    ].filter((_, index) => lineButtons[index].getAttribute('aria-pressed') === 'true');
+    const empty = 'No shared daily closes in this lookback.';
+    const gap = { id: 'I', label: 'Historical gap', points: rows.map(([, , , value]) => ({ value })), unit: 'bp', axisTitle: 'Gap (bp)' };
+    const showGap = gapOverlay.getAttribute('aria-pressed') === 'true';
+    showChart(leadChart, { ...base, label: 'Leader and laggard daily closes', series: visible,
+      secondary: showGap ? gap : undefined,
+      empty: visible.length || showGap ? empty : 'Turn on a chart line to show its history.' });
+    gapChart.hidden = showGap;
+    if (!showGap) showChart(gapChart, { ...base, label: 'Leader minus laggard daily closes', series: [gap], empty });
+    const latest = rows.at(-1);
+    const score = correlation === null ? 'Correlation unavailable' : `Correlation ${formatValue(correlation, 'bp', true)}`;
+    comparison.querySelector('[data-breakout-pair-summary]').textContent = [
+      'Leader minus laggard',
+      latest ? `Latest shared close ${unit(latest[3])} on ${date(latest[0])}` : '',
+      `${score} on ${changes} matched daily changes`,
+    ].filter(Boolean).join(' · ');
+  }
+
+  function openComparison(candidate, triggerLabel) {
+    const { group, lead, lag } = candidate;
+    const { rows } = breakoutPairHistory(lead.closes, lag.closes, today, strategyRangeWindows.at(-1));
+    const last = rows.at(-1);
+    selection = { candidate, triggerLabel, stats: breakoutGapStatistics(rows, today), latestDay: last?.[0], latestGap: last?.[3] };
+    comparison.querySelector('h2').textContent = group.name;
+    comparison.querySelector('[data-breakout-context]').textContent = `${group.marketLabel} · ${monthLabel(lead.start)} vs ${monthLabel(lag.start)}`;
+    lineButtons.forEach((button, i) => {
+      button.setAttribute('aria-pressed', 'true');
+      button.querySelector('span').textContent = i === 0 ? `Leader · ${monthLabel(lead.start)}` : `Laggard · ${monthLabel(lag.start)}`;
+    });
+    compareLookback.value = String(strategyRangeWindows.at(-1));
+    gapOverlay.setAttribute('aria-pressed', 'false');
+    leadChart.replaceChildren();
+    gapChart.replaceChildren();
+    comparison.returnValue = '';
+    comparison.showModal();
+    comparison.scrollTop = 0;
+    renderPair();
+    const feed = getFeed();
+    showLiveGap(feed.state === 'connected' ? liveBoardReader(getBook(), feed.quotes) : null);
+  }
+
+  function rebuildOptions(field, values, label) {
+    const selected = field.value;
+    field.replaceChildren(new Option(label, 'all'), ...values.map(value => new Option(value, value)));
+    if (values.includes(selected)) field.value = selected;
+  }
+
+  function historyFor(closes, window) {
+    if (!windows.has(closes)) {
+      const ranges = new Map(closingRanges(closes, today).map(range => [range.days, range]));
+      let previous;
+      for (const close of closes) if (!previous || close[0] > previous[0]) previous = close;
+      windows.set(closes, { ranges, previous });
+    }
+    const entry = windows.get(closes);
+    return { range: entry.ranges.get(window), previous: entry.previous?.[1], previousDay: entry.previous?.[0] };
+  }
+
+  function update() {
+    const book = getBook();
+    const day = londonDay();
+    if (book !== observedBook || day !== today) {
+      observedBook = book;
+      today = day;
+      history = historicalPercentiles(book, today, strategyRangeWindows.at(-1));
+      groups = getGroups().map(group => ({
+        ...group, starts: strategyStarts(book, group.strategy, { cadence: 'quarterly' }).sort((a, b) => a - b),
+      })).filter(group => group.starts.some((start, index) => group.starts[index + 1] - start === 3));
+      rebuildOptions(fields.market, [...new Set(groups.map(group => group.marketLabel))], 'All markets and pairs');
+      rebuildOptions(fields.group, [...new Set(groups.map(group => group.group))], 'All products');
+    }
+    const feed = getFeed();
+    if (feed.state !== 'connected') {
+      showLiveGap(null);
+      candidates = [];
+      status.textContent = 'Connect live prices to scan for breakouts.';
+      results.replaceChildren();
+      return;
+    }
+    if (!fields.minimum.validity.valid) {
+      candidates = [];
+      status.textContent = 'Enter a valid minimum breakout in basis points.';
+      results.replaceChildren();
+      return;
+    }
+    const reader = liveBoardReader(book, feed.quotes);
+    showLiveGap(reader);
+    const window = Number(fields.window.value);
+    const selected = groups.filter(group => (fields.market.value === 'all' || group.marketLabel === fields.market.value)
+      && (fields.group.value === 'all' || group.group === fields.group.value));
+    let assessed = 0;
+    candidates = selected.flatMap(group => {
+      const series = group.starts.map(start => {
+        const point = readStrategy(group.strategy, group.id, start, reader);
+        if (!point) return { start };
+        const closes = history.strategyRows(group.strategy, group.id, start, reader);
+        const values = historyFor(closes, window);
+        if (values.range.count >= minimumPercentileDays) assessed++;
+        return { start, value: point.value, closes, ...values };
+      });
+      return quarterlyBreakoutPairs(series, fields.minimum.valueAsNumber, fields.direction.value, fields.opposite.checked)
+        .map(pair => ({ ...pair, group }));
+    }).sort((a, b) => b.distance - a.distance || a.toBoundary - b.toBoundary);
+    const summary = `${candidates.length} candidate${candidates.length === 1 ? '' : 's'} · ${assessed.toLocaleString('en-GB')} quoted deliveries with enough history · QuantHub closes through ${date(history.latest)}`;
+    if (status.textContent !== summary) status.textContent = summary;
+    const markup = candidates.length ? `<table aria-label="Quarterly lead–lag breakouts">
+      <thead><tr><th scope="col">Structure</th><th scope="col">Market / pair</th><th scope="col">Leader</th><th scope="col">Leader VWAP</th>
+        <th scope="col">Breakout</th><th scope="col">Laggard</th><th scope="col">Laggard VWAP</th><th scope="col">Laggard Δ vs close</th>
+        <th scope="col">To laggard’s boundary</th><th scope="col">Charts</th></tr></thead>
+      <tbody>${candidates.map(({ group, lead, lag, side, distance, offset, lagMove, boundary, toBoundary }, index) => `<tr>
+        <th scope="row">${esc(group.name)}</th><td>${esc(group.marketLabel)}</td><td>${monthLabel(lead.start)}</td>
+        <td class="as-num" title="${esc(`Range ${formatValue(lead.range.low, 'bp')} to ${formatValue(lead.range.high, 'bp')} bp · Last close ${date(lead.previousDay)}`)}">${formatValue(lead.value, 'bp')}</td>
+        <td><span class="breakout-${side}">${side === 'up' ? 'Above' : 'Below'} by ${formatValue(distance, 'bp')} bp</span></td>
+        <td>${monthLabel(lag.start)} <small>${offset < 0 ? 'Previous' : 'Next'}</small></td>
+        <td class="as-num" title="${esc(`Range ${formatValue(lag.range.low, 'bp')} to ${formatValue(lag.range.high, 'bp')} bp · Last close ${date(lag.previousDay)}`)}">${formatValue(lag.value, 'bp')}</td>
+        <td class="as-num">${unit(lagMove)}</td><td class="as-num">${formatValue(toBoundary, 'bp')} bp to ${boundary}</td>
+        <td><button class="button small" type="button" data-breakout-index="${index}"
+          aria-label="${esc(`Compare ${group.name} · ${group.marketLabel} · ${monthLabel(lead.start)} and ${monthLabel(lag.start)}`)}">Compare</button></td>
+      </tr>`).join('')}</tbody></table>` : '<p class="empty">No adjacent deliveries match the current breakout filters.</p>';
+    if (markup !== results.dataset.markup || !results.firstChild) {
+      const focused = results.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
+      const { scrollLeft, scrollTop } = results;
+      results.innerHTML = markup;
+      results.dataset.markup = markup;
+      results.scrollLeft = scrollLeft;
+      results.scrollTop = scrollTop;
+      if (focused) [...results.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === focused)?.focus({ preventScroll: true });
+    }
+  }
+
+  controls.addEventListener('change', update);
+  compareLookback.addEventListener('change', renderPair);
+  for (const button of [...lineButtons, gapOverlay]) button.addEventListener('click', () => {
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    renderPair();
+  });
+  comparison.querySelector('[data-breakout-candles]').addEventListener('click', () => {
+    const { candidate, triggerLabel } = selection;
+    comparison.close('candles');
+    openCharts(candidate, triggerLabel, today);
+  });
+  comparison.addEventListener('close', () => {
+    if (comparison.returnValue === 'candles') return;
+    const label = selection?.triggerLabel;
+    [...results.querySelectorAll('[data-breakout-index]')].find(button => button.getAttribute('aria-label') === label)
+      ?.focus({ preventScroll: true });
+  });
+  results.addEventListener('click', event => {
+    const button = event.target.closest('[data-breakout-index]');
+    const candidate = button ? candidates[Number(button.dataset.breakoutIndex)] : undefined;
+    if (candidate) openComparison(candidate, button.getAttribute('aria-label'));
+  });
+  return {
+    update,
+    invalidate() { observedBook = undefined; update(); },
+  };
 }
 
 export function mountMarketSignals(main, getBook, getFeed, structures, getSaved) {

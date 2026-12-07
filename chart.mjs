@@ -18,8 +18,12 @@ function rounded(value, precision) {
   return Math.abs(value) < 0.5 * 10 ** -precision ? 0 : value;
 }
 
+const wholeNumber = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 0 });
+
 export function formatValue(value, unit, plus = false) {
   if (!Number.isFinite(value)) return '—';
+  if (unit === '%') return `${rounded(value, 1).toFixed(1)}%`;
+  if (unit === 'contracts') return `${plus && value > 0 ? '+' : ''}${wholeNumber.format(value)}`;
   const precision = unit === 'bp' ? 2 : 4;
   const number = rounded(value, precision);
   return `${plus && number > 0 ? '+' : ''}${number.toFixed(precision)}`;
@@ -148,14 +152,15 @@ function zoomAxis(domain, base, anchor, factor, minimumSpan) {
 function zoomChart(canvas, xAnchor, yAnchor, factor) {
   const model = charts.get(canvas);
   const { base, viewport } = model;
-  const x = zoomAxis(viewport.x, base.x, xAnchor, factor, Math.min(1, (base.x[1] - base.x[0]) / 2));
+  const minSpan = model.candleInterval ? model.candleInterval * 5 : 1;
+  const x = zoomAxis(viewport.x, base.x, xAnchor, factor, Math.min(minSpan, (base.x[1] - base.x[0]) / 2));
   const y = zoomAxis(viewport.y, base.y, yAnchor, factor, (base.y[1] - base.y[0]) / 200);
   const atBase = [x, y].every(([low, high], index) => {
     const [baseLow, baseHigh] = index === 0 ? base.x : base.y;
     return Math.abs(low - baseLow) < 1e-9 && Math.abs(high - baseHigh) < 1e-9;
   });
   model.zoom = atBase ? null : { x, y };
-  model.hover = null;
+  model.hover = model.cursorY = null;
   draw(canvas);
 }
 
@@ -164,7 +169,91 @@ function resetZoom(canvas) {
   if (!model.zoom) return;
   model.zoom = null;
   model.hover = null;
+  model.cursorY = null;
   draw(canvas);
+}
+
+export function adjustChartView(container, action) {
+  const canvas = container.querySelector('canvas');
+  if (!charts.get(canvas)?.plot) return;
+  if (action === 'reset') resetZoom(canvas);
+  else zoomChart(canvas, .5, .5, action === 'in' ? .65 : 1.55);
+}
+
+export function updateChartReference(container, reference) {
+  const canvas = container.querySelector('canvas');
+  const model = charts.get(canvas);
+  if (!model || (model.reference?.value === reference?.value && model.reference?.label === reference?.label)) return;
+  model.reference = reference;
+  draw(canvas);
+}
+
+function panChart(canvas, domain, horizontal, vertical = 0) {
+  const model = charts.get(canvas);
+  if (!model.zoom) return;
+  function shift(axis, fraction) {
+    const [low, high] = domain[axis];
+    const span = high - low;
+    const [first, last] = model.base[axis];
+    const start = clamp(low + fraction * span, first, Math.max(first, last - span));
+    return [start, start + span];
+  }
+  model.zoom = { x: shift('x', horizontal), y: shift('y', vertical) };
+  model.hover = model.cursorY = null;
+  draw(canvas);
+}
+
+function installPriceTools(canvas, container) {
+  container.insertAdjacentHTML('beforeend', '<div class="price-cursor-mark chart-price-mark" hidden><button type="button" aria-label="Mark cursor price">+</button><span></span></div>');
+  const marker = container.querySelector('.chart-price-mark');
+  let drag;
+  marker.querySelector('button').addEventListener('click', () => {
+    const model = charts.get(canvas);
+    if (!marker.hidden) model.priceTools.onMark(model.cursorPrice);
+  });
+  marker.addEventListener('pointerleave', event => {
+    if (event.relatedTarget === canvas) return;
+    const model = charts.get(canvas);
+    model.hover = model.cursorY = null;
+    draw(canvas);
+  });
+  canvas.addEventListener('pointerdown', event => {
+    const model = charts.get(canvas);
+    const plot = model.plot;
+    if (!model.zoom || event.button !== 0 || !plot || event.offsetX < plot.left || event.offsetX > plot.right
+        || event.offsetY < plot.top || event.offsetY > plot.bottom) return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, domain: model.viewport };
+    canvas.setPointerCapture(event.pointerId);
+    canvas.classList.add('is-panning');
+  });
+  canvas.addEventListener('pointermove', event => {
+    const model = charts.get(canvas);
+    if (drag?.id === event.pointerId && model.plot) {
+      const { left, right, top, bottom } = model.plot;
+      panChart(canvas, drag.domain, (drag.x - event.clientX) / (right - left), (event.clientY - drag.y) / (bottom - top));
+      return;
+    }
+    const plot = model.plot;
+    model.cursorY = plot && event.offsetX >= plot.left && event.offsetX <= plot.right &&
+      event.offsetY >= plot.top && event.offsetY <= plot.bottom ? event.offsetY : null;
+    model.hover = model.cursorY == null ? null : model.nearest?.(event.offsetX);
+    draw(canvas);
+  });
+  canvas.addEventListener('lostpointercapture', () => {
+    drag = undefined;
+    canvas.classList.remove('is-panning');
+  });
+  canvas.addEventListener('keydown', event => {
+    const model = charts.get(canvas);
+    if (event.key === 'Enter' && !marker.hidden) {
+      event.preventDefault();
+      model.priceTools.onMark(model.cursorPrice);
+    } else if (model.zoom && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+      event.preventDefault();
+      panChart(canvas, model.viewport, event.key === 'ArrowLeft' ? -.25 : .25);
+    }
+  });
+  return marker;
 }
 
 function draw(canvas) {
@@ -172,7 +261,7 @@ function draw(canvas) {
   const area = canvasContext(canvas);
   if (!model || !area) return;
   const { context: ctx, width, height } = area;
-  const { starts, series, unit, hover, tooltip, describe, xRange, tickLabel = monthLabel, reference } = model;
+  const { starts, series, unit, hover, tooltip, describe, xRange, tickLabel = monthLabel, reference, secondary } = model;
   const palette = getComputedStyle(canvas);
   const axisColor = palette.getPropertyValue('--muted').trim();
   const gridColor = palette.getPropertyValue('--plot-grid').trim();
@@ -183,52 +272,80 @@ function draw(canvas) {
   model.sigma.update(moments, mark, model.sigmaBasis ?? 'plotted observations');
   const bands = model.sigma.enabled ? moments : null;
   tooltip.hidden = true;
+  if (model.priceMarker) model.priceMarker.hidden = true;
+  if (model.referenceTag) model.referenceTag.hidden = true;
   model.nearest = null;
   model.clipped = 0;
   model.plot = null;
   ctx.font = '12px "Segoe UI", sans-serif';
-  const prices = series.flatMap(line => line.points.map(point => point?.value)).filter(Number.isFinite);
-  if (!prices.length) {
+  const prices = series.flatMap(line => line.points.flatMap(point => model.candleInterval
+    ? [point?.low, point?.high] : [point?.value])).filter(Number.isFinite);
+  const secondaryPrices = secondary?.points.map(point => point?.value).filter(Number.isFinite) ?? [];
+  const hasPrimary = prices.length > 0;
+  const hasSecondary = secondaryPrices.length > 0;
+  if (!hasPrimary && !hasSecondary) {
     ctx.fillStyle = axisColor;
     ctx.textAlign = 'center';
     ctx.fillText(model.empty, width / 2, height / 2, Math.max(80, width - 30));
     return;
   }
   if (reference) prices.push(reference.value);
+  for (const price of model.priceTools?.levels ?? []) prices.push(price);
 
-  const fitted = bounds(prices, unit, model.focused);
-  const yRange = sigmaBounds(fitted.low, fitted.high, bands);
+  const fitted = bounds(hasPrimary ? prices : secondaryPrices, unit, hasPrimary && model.focused);
+  const yRange = model.yRange ?? sigmaBounds(fitted.low, fitted.high, bands);
   const base = { x: xRange ?? [starts[0], starts.at(-1)], y: yRange };
   const viewport = model.zoom ?? base;
   const [first, last] = viewport.x, [low, high] = viewport.y;
-  const left = width < 430 ? 53 : 66;
-  const right = width - 22, top = 27, bottom = height - 39;
+  const left = unit === 'contracts' ? 78 : width < 430 ? 53 : 66;
+  const right = width - (hasSecondary || model.referenceTag ? 66 : 22), top = 27, bottom = height - 39;
+  if (right <= left || bottom <= top) return;
   Object.assign(model, { base, viewport, clipped: fitted.clipped, plot: { left, right, top, bottom } });
   canvas.dataset.zoomed = String(Boolean(model.zoom));
   const step = tickStep(high - low);
   const digits = Math.max(0, Math.min(6, Math.ceil(-Math.log10(step)) + Number(step / 10 ** Math.floor(Math.log10(step)) === 2.5)));
   const x = key => last === first ? (left + right) / 2 : left + (key - first) / (last - first) * (right - left);
   const y = value => bottom - (value - low) / (high - low) * (bottom - top);
-  drawSigma(ctx, palette, { left, right, top, bottom, y }, bands, unit);
-  ctx.fillStyle = axisColor;
-  ctx.textAlign = 'left';
-  ctx.fillText(model.axisTitle ?? (unit === 'bp' ? 'Basis points' : 'Price'), 9, 15);
-
-  const firstTick = Math.ceil(low / step - 1e-9);
-  const lastTick = Math.floor(high / step + 1e-9);
-  for (let i = firstTick; i <= lastTick; i++) {
-    const tick = step * i;
-    const graphY = y(tick);
-    ctx.strokeStyle = Math.abs(tick) < step / 100 ? originColor : gridColor;
-    ctx.beginPath();
-    ctx.moveTo(left, graphY);
-    ctx.lineTo(right, graphY);
-    ctx.stroke();
-    ctx.fillStyle = axisColor;
-    ctx.textAlign = 'right';
-    ctx.fillText(rounded(tick, digits).toFixed(digits), left - 8, graphY + 4);
-  }
   const visible = starts.flatMap((start, index) => start >= first && start <= last ? [index] : []);
+  let secondaryY;
+  if (hasSecondary) {
+    const values = visible.map(index => secondary.points[index]?.value).filter(Number.isFinite);
+    const fit = bounds(values.length ? values : secondaryPrices, secondary.unit ?? unit);
+    secondaryY = value => bottom - (value - fit.low) / (fit.high - fit.low) * (bottom - top);
+    const tickSize = tickStep(fit.high - fit.low);
+    const color = palette.getPropertyValue(`--plot-${secondary.id}`).trim() || secondary.color;
+    ctx.fillStyle = ctx.strokeStyle = color;
+    ctx.textAlign = 'left';
+    ctx.fillText(secondary.axisTitle, right + 6, top + 8);
+    ctx.beginPath(); ctx.moveTo(right, top); ctx.lineTo(right, bottom); ctx.stroke();
+    for (let tick = Math.ceil(fit.low / tickSize); tick <= Math.floor(fit.high / tickSize); tick++) {
+      const value = tick * tickSize, at = secondaryY(value);
+      if (at < top + 22) continue;
+      ctx.beginPath(); ctx.moveTo(right, at); ctx.lineTo(right + 4, at); ctx.stroke();
+      ctx.fillText(formatValue(value, secondary.unit ?? unit), right + 7, at + 4);
+    }
+  }
+  if (hasPrimary) {
+    drawSigma(ctx, palette, { left, right, top, bottom, y }, bands, unit);
+    ctx.fillStyle = axisColor;
+    ctx.textAlign = 'left';
+    ctx.fillText(model.axisTitle ?? (unit === 'bp' ? 'Basis points' : 'Price'), 9, 15);
+
+    const firstTick = Math.ceil(low / step - 1e-9);
+    const lastTick = Math.floor(high / step + 1e-9);
+    for (let i = firstTick; i <= lastTick; i++) {
+      const tick = step * i;
+      const graphY = y(tick);
+      ctx.strokeStyle = Math.abs(tick) < step / 100 ? originColor : gridColor;
+      ctx.beginPath();
+      ctx.moveTo(left, graphY);
+      ctx.lineTo(right, graphY);
+      ctx.stroke();
+      ctx.fillStyle = axisColor;
+      ctx.textAlign = 'right';
+      ctx.fillText(unit === 'contracts' ? wholeNumber.format(tick) : rounded(tick, digits).toFixed(digits), left - 8, graphY + 4);
+    }
+  }
   const labelCapacity = Math.max(2, Math.floor((right - left) / 80));
   const labels = xRange
     ? Array.from({ length: labelCapacity }, (_, i) =>
@@ -253,7 +370,28 @@ function draw(canvas) {
   ctx.beginPath();
   ctx.rect(left - 3, top - 3, right - left + 6, bottom - top + 6);
   ctx.clip();
-  for (const line of series) {
+  const lines = hasSecondary ? [...series, secondary] : series;
+  for (const line of lines) {
+    const isSecondary = line === secondary;
+    if (!isSecondary && model.candleInterval) {
+      const slot = x(first + model.candleInterval) - x(first);
+      const body = clamp(slot * .7, 1, 13);
+      for (const index of visible) {
+        const bar = line.points[index];
+        if (!bar || !Number.isFinite(bar.value)) continue;
+        const px = x(starts[index]), opening = y(bar.open), closing = y(bar.value);
+        const color = palette.getPropertyValue(bar.value >= bar.open ? '--positive' : '--negative').trim();
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px, y(bar.high));
+        ctx.lineTo(px, y(bar.low));
+        ctx.stroke();
+        ctx.fillRect(px - body / 2, Math.min(opening, closing), body, Math.max(1, Math.abs(opening - closing)));
+      }
+      continue;
+    }
+    const toY = isSecondary ? secondaryY : y;
     const color = palette.getPropertyValue(`--plot-${line.id}`).trim()
       || (line.id === 'intermarket' ? palette.getPropertyValue('--plot-SR3').trim() : line.color);
     ctx.strokeStyle = color;
@@ -264,11 +402,11 @@ function draw(canvas) {
     let joined = false;
     starts.forEach((start, index) => {
       const value = line.points[index]?.value;
-      if (!Number.isFinite(value) || (model.focused && (value < fitted.low || value > fitted.high))) {
-        joined = false;
+      if (!Number.isFinite(value) || (!isSecondary && model.focused && (value < fitted.low || value > fitted.high))) {
+        if (!model.connectGaps) joined = false;
         return;
       }
-      const px = x(start), py = y(value);
+      const px = x(start), py = toY(value);
       if (joined) ctx.lineTo(px, py);
       else ctx.moveTo(px, py);
       joined = true;
@@ -280,7 +418,7 @@ function draw(canvas) {
       const value = line.points[index]?.value;
       if (!Number.isFinite(value)) return;
       ctx.beginPath();
-      if (!model.zoom && (value < low || value > high)) {
+      if (!isSecondary && !model.zoom && (value < low || value > high)) {
         const direction = value > high ? 1 : -1;
         const edge = value > high ? top : bottom;
         const px = x(start);
@@ -288,8 +426,8 @@ function draw(canvas) {
         ctx.lineTo(px + 4, edge + direction * 7);
         ctx.lineTo(px - 4, edge + direction * 7);
         ctx.closePath();
-      } else if (value >= low && value <= high) {
-        ctx.arc(x(start), y(value), starts.length > 25 ? 2 : 2.75, 0, 2 * Math.PI);
+      } else if (isSecondary || value >= low && value <= high) {
+        ctx.arc(x(start), toY(value), starts.length > 25 ? 2 : 2.75, 0, 2 * Math.PI);
       }
       ctx.fill();
     });
@@ -305,7 +443,36 @@ function draw(canvas) {
     ctx.stroke();
     ctx.setLineDash([]);
   }
+  for (const price of model.priceTools?.levels ?? []) {
+    if (price < low || price > high) continue;
+    const at = y(price);
+    ctx.strokeStyle = ctx.fillStyle = palette.getPropertyValue('--blue').trim();
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(left, at);
+    ctx.lineTo(right, at);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.textAlign = 'right';
+    ctx.fillText(formatValue(price, unit), right - 5, clamp(at - 4, top + 11, bottom - 4));
+  }
   ctx.restore();
+  if (model.referenceTag && reference && reference.value >= low && reference.value <= high) {
+    const at = y(reference.value);
+    const tag = model.referenceTag;
+    ctx.strokeStyle = palette.getPropertyValue('--plot-reference').trim();
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(right, at);
+    ctx.lineTo(right + 5, at);
+    ctx.stroke();
+    tag.style.left = `${right + 5}px`;
+    tag.style.top = `${at}px`;
+    tag.textContent = formatValue(reference.value, unit);
+    tag.title = reference.label;
+    tag.hidden = false;
+  }
 
   model.nearest = pointer => {
     if (!visible.length || pointer < left - 15 || pointer > right + 15) return null;
@@ -322,6 +489,21 @@ function draw(canvas) {
     ctx.stroke();
     ctx.setLineDash([]);
   }
+  if (model.priceMarker && model.cursorY != null && model.cursorY >= top && model.cursorY <= bottom) {
+    const at = model.cursorY;
+    model.cursorPrice = high - (at - top) / (bottom - top) * (high - low);
+    ctx.strokeStyle = palette.getPropertyValue('--plot-crosshair').trim();
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(left, at);
+    ctx.lineTo(right, at);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    model.priceMarker.style.top = `${at}px`;
+    model.priceMarker.querySelector('span').textContent = formatValue(model.cursorPrice, unit);
+    model.priceMarker.hidden = false;
+  }
   if (!visible.includes(hover)) return;
   const hoverX = x(starts[hover]);
   ctx.strokeStyle = palette.getPropertyValue('--plot-crosshair').trim();
@@ -333,14 +515,21 @@ function draw(canvas) {
 
   const heading = document.createElement('strong');
   heading.textContent = describe(starts[hover]);
-  const levels = series.map((line, index) => ({ label: line.label, value: line.points[hover]?.value, moments: model.moments[index] }));
+  const levels = model.candleInterval ? series.flatMap(line => {
+    const bar = line.points[hover];
+    return bar ? [
+      { label: 'Open', value: bar.open }, { label: 'High', value: bar.high },
+      { label: 'Low', value: bar.low }, { label: 'Close', value: bar.value },
+    ] : [];
+  }) : series.map((line, index) => ({ label: line.label, value: line.points[hover]?.value, moments: model.moments[index] }));
+  if (hasSecondary) levels.push({ label: secondary.label, value: secondary.points[hover]?.value, unit: secondary.unit });
   if (reference) levels.push({ ...reference, moments });
   const details = levels.map(level => {
     const row = document.createElement('div');
     const title = document.createElement('span'), price = document.createElement('span');
     title.textContent = level.label;
     const sigma = model.sigma.enabled ? sigmaLabel(level.value, level.moments) : '';
-    price.textContent = `${formatValue(level.value, unit)}${sigma ? ` · ${sigma}` : ''}`;
+    price.textContent = `${formatValue(level.value, level.unit ?? unit)}${sigma ? ` · ${sigma}` : ''}`;
     row.append(title, price);
     return row;
   });
@@ -358,15 +547,17 @@ export function showChart(container, data) {
     canvas = container.querySelector('canvas');
     canvas.addEventListener('pointermove', event => {
       const model = charts.get(canvas);
+      if (model.priceTools) return;
       const index = model.nearest?.(event.offsetX) ?? null;
       if (index !== model.hover) {
         model.hover = index;
         draw(canvas);
       }
     });
-    canvas.addEventListener('pointerleave', () => {
+    canvas.addEventListener('pointerleave', event => {
       const model = charts.get(canvas);
-      model.hover = null;
+      if (model.priceMarker?.contains(event.relatedTarget)) return;
+      model.hover = model.cursorY = null;
       draw(canvas);
     });
     canvas.addEventListener('click', event => {
@@ -395,7 +586,16 @@ export function showChart(container, data) {
     });
   }
   const previous = charts.get(canvas);
-  const view = JSON.stringify([data.label, data.focused, data.unit, data.series.map(line => line.label), data.starts]);
+  let referenceTag = previous?.referenceTag;
+  if (data.referenceAxis && !referenceTag) {
+    referenceTag = document.createElement('span');
+    referenceTag.className = 'chart-reference-tag';
+    referenceTag.hidden = true;
+    container.append(referenceTag);
+  }
+  const priceMarker = data.priceTools ? previous?.priceMarker ?? installPriceTools(canvas, container) : undefined;
+  if (priceMarker) canvas.setAttribute('aria-description', 'Scroll to zoom. Drag or use the arrow keys to pan after zooming. Hover to inspect prices or press Enter to mark the cursor price. Press zero to reset.');
+  const view = JSON.stringify([data.label, data.focused, data.unit, data.candleInterval, data.series.map(line => line.label), data.zoomKey ?? data.starts]);
   const keepView = previous?.view === view;
   const sigma = previous?.sigma ?? mountSigmaToggle(container, () => {
     const current = charts.get(canvas);
@@ -416,13 +616,15 @@ export function showChart(container, data) {
   });
   const model = {
     ...data, view, hover: keepView ? previous.hover : null, zoom: keepView ? previous.zoom : null,
+    priceMarker, referenceTag, cursorY: keepView ? previous.cursorY : null,
     tooltip: container.querySelector('.chart-tip'),
     sigma, seriesKey,
     moments: data.series.map(line => sigmaMoments(line.points.map(point => point?.value), data.sigmaBasis ? minimumPercentileDays : 2)),
   };
   charts.set(canvas, model);
   draw(canvas);
-  canvas.setAttribute('aria-label', model.clipped ? `${data.label}, ${model.clipped} points outside the visible scale` : data.label);
+  canvas.setAttribute('aria-label', [data.label, data.secondary ? `${data.secondary.label} on the right axis` : '',
+    model.clipped ? `${model.clipped} points outside the visible scale` : ''].filter(Boolean).join(', '));
   return model.clipped ?? 0;
 }
 

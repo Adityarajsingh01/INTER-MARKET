@@ -63,7 +63,7 @@ class QuantHub:
         self.next_ohlc = 0.0
         self.ohlc_spacing = ohlc_spacing
 
-    def get(self, endpoint, parameters, *, protected=False):
+    def get(self, endpoint, parameters, *, protected=False, result_key=None):
         headers = self.headers if protected else {"Accept": "application/json"}
         request = Request(BASE_URL + endpoint + "?" + urlencode(parameters), headers=headers)
         for attempt in range(2):
@@ -75,6 +75,8 @@ class QuantHub:
                     payload = json.load(response)
                 if isinstance(payload, dict) and payload.get("status") == "SUCCESS":
                     payload = payload.get("data")
+                if isinstance(payload, dict) and result_key:
+                    payload = payload.get(result_key)
                 if not isinstance(payload, list):
                     raise RuntimeError(f"QuantHub returned a different format for {endpoint}.")
                 return payload

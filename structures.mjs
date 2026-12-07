@@ -1,8 +1,9 @@
 import { candleSigma, canvasContext, clamp, drawSigma, formatValue, mountSigmaToggle, showChart, sigmaBounds, tickStep } from './chart.mjs';
 import {
-  contractLabel, curveStarts, historicalPercentiles, keyOf, liveBoardReader, londonDay, marketReader, markets, monthLabel,
+  contractLabel, curveStarts, historicalPercentiles, keyOf, liveBoardReader, londonDay, marketReader, markets, monthLabel, outrightPivotChoices,
   percentileWindows, readStrategy, strategyLegArgs, strategyStarts, typeLabel,
 } from './curve-engine.mjs';
+import { drawPivotOverlay, mountPivotOutrightComparison } from './strategy-history.mjs';
 
 const labels = { SR3: 'SR3 · SOFR', I: 'Euribor', SO3: 'SONIA', intermarket: 'Custom markets' };
 export const structurePresets = [
@@ -58,7 +59,7 @@ export function readStructures() {
   } catch { return []; }
 }
 
-export function mountStructures(main, book, getFeed) {
+export function mountStructures(main, book, getFeed, addToWishlist) {
   const presets = structurePresets;
   let custom = readStructures();
   let selected, editing, delivery, request, result, boardRows = [];
@@ -93,6 +94,7 @@ export function mountStructures(main, book, getFeed) {
         <label class="input-label">Through <input name="through" type="date" min="${firstDate}" max="${today}" required></label>
         <button class="button small" type="submit">Load candles</button>
       </form>
+      <div class="pivot-comparison-controls" data-pivot-controls hidden></div>
       <div class="structure-quotes" role="group" aria-label="Selected structure quotes" hidden></div>
       <p id="structure-history-status" role="status" class="notice"></p>
       <div id="structure-candles" hidden>
@@ -115,6 +117,7 @@ export function mountStructures(main, book, getFeed) {
         <div class="structure-chart-readout as-num"></div>
         <div class="table-scroll structure-ohlc-table"></div>
       </div>
+      <div data-pivot-plot></div>
     </section>
     <section class="panel lower-section" aria-label="Whole strategy curve">
       <div class="panel-head wrap"><div><h2>Whole strategy curve</h2><p>Weighted values by delivery month in basis points.</p></div>
@@ -138,6 +141,9 @@ export function mountStructures(main, book, getFeed) {
   const quotesPanel = main.querySelector('.structure-quotes');
   const status = main.querySelector('#structure-history-status');
   const candlePanel = main.querySelector('#structure-candles');
+  const pivotControls = main.querySelector('[data-pivot-controls]');
+  const pivotComparison = mountPivotOutrightComparison(pivotControls, main.querySelector('[data-pivot-plot]'), () =>
+    outrightPivotChoices(book, getFeed(), selectedLegs(selectedMarkets()).flatMap(orders => orders.map(([market]) => market))), drawCandles);
   const candleSeries = main.querySelector('#structure-candle-series');
   const chartView = main.querySelector('#structure-chart-view');
   const canvas = candlePanel.querySelector('canvas');
@@ -255,6 +261,7 @@ export function mountStructures(main, book, getFeed) {
   }
 
   function openStructure(structure, { start = delivery, id = activeMarket, focus = true } = {}) {
+    if (selected?.id !== structure.id) pivotComparison.clear(true);
     selected = structure;
     if (id !== 'intermarket') activeMarket = id;
     syncComparison();
@@ -282,6 +289,7 @@ export function mountStructures(main, book, getFeed) {
   function closeStructure() {
     request?.abort();
     referenceRequest?.abort();
+    pivotComparison.clear(true);
     selected = result = reference = referenceKey = undefined;
     workbench.hidden = true;
     if (openedCell?.isConnected) openedCell.focus();
@@ -341,12 +349,18 @@ export function mountStructures(main, book, getFeed) {
         : !reference ? 'Loading…' : reference.warning ? 'Close unavailable' : 'No recent common close';
       return `<article class="structure-quote" aria-label="${escape(labels[id])} ${escape(monthLabel(delivery))}">
         <h3>${escape(labels[id])} <small>${escape(monthLabel(delivery))} · bp</small></h3>
+        <button type="button" class="button small" data-structure-wishlist="${escape(id)}">Add to wishlist</button>
         <dl><div><dt>Live VWAP</dt><dd>${price(live)}</dd>${liveStatus ? `<small>${liveStatus}</small>` : ''}</div>
         <div><dt>Previous day close</dt><dd>${price(close?.value)}</dd><small>${closeStatus}</small></div>
         <div><dt>Day change</dt><dd class="${change > 0 ? 'quote-up' : change < 0 ? 'quote-down' : ''}">${dayChange}</dd></div></dl>
       </article>`;
     }).join('');
   }
+  quotesPanel.addEventListener('click', event => {
+    const id = event.target.closest('[data-structure-wishlist]')?.dataset.structureWishlist;
+    if (!id || !selected || delivery === undefined) return;
+    addToWishlist({ label: `${selected.name} · ${labels[id]} · ${monthLabel(delivery)}`, unit: 'bp', legs: selectedLegs([id])[0] });
+  });
 
   function refreshReference(retry = false) {
     if (!selected) return;
@@ -381,6 +395,8 @@ export function mountStructures(main, book, getFeed) {
   async function loadCandles(keepChart = false) {
     request?.abort();
     if (!keepChart) {
+      pivotComparison.clear();
+      pivotControls.hidden = true;
       candlePanel.hidden = true;
       result = undefined;
       viewport = undefined;
@@ -457,6 +473,7 @@ export function mountStructures(main, book, getFeed) {
     if (overlay.length) choices.unshift(['overlay', ids.length === 3 ? 'All three markets' : 'Both markets']);
     candleSeries.innerHTML = options(choices, oldSeries || (ids.length === 3 ? 'overlay' : '0'));
     if (!currentBars().length) candleSeries.value = String(data.series.findIndex(bars => bars.length));
+    updatePivotSeries();
     const sampling = data.sample === '5M' ? '5-minute' : 'hourly';
     say([`${monthLabel(delivery)} · Synthetic OHLC from matched ${sampling} leg closes · UTC · Basis points`,
       ...(partial ? ['Loading the rest of the date range…'] : []), ...data.warnings].join(' · '), data.warnings.length > 0);
@@ -471,6 +488,15 @@ export function mountStructures(main, book, getFeed) {
   function currentBars() {
     if (candleSeries.value === 'overlay') return result?.overlay ?? [];
     return result?.series[Number(candleSeries.value)] ?? [];
+  }
+
+  function updatePivotSeries() {
+    const index = candleSeries.value === 'overlay' ? 0 : Number(candleSeries.value);
+    const bars = result.series[index] ?? [];
+    const label = candleSeries.value === 'overlay' ? labels[result.ids[0]] : candleSeries.selectedOptions[0]?.textContent;
+    pivotControls.hidden = false;
+    pivotComparison.setSeries(bars.map(bar => [bar[0], bar[4]]), fields.interval.value, 'bp',
+      `${selected.name} · ${label}`);
   }
 
   function visibleBars() {
@@ -521,6 +547,7 @@ export function mountStructures(main, book, getFeed) {
 
   function paintCandles() {
     const bars = visibleBars();
+    pivotComparison.setWindow(bars[0]?.[0], bars.at(-1)?.[0]);
     const count = currentBars().length;
     const windowSize = bars.length;
     const overlay = candleSeries.value === 'overlay';
@@ -602,7 +629,8 @@ export function mountStructures(main, book, getFeed) {
       paintReadout();
       return;
     }
-    const left = 61, right = width - 15, bottom = height - 34, top = 26;
+    const pivotOverlay = pivotComparison.overlayPoints(bars);
+    const left = 61, right = width - (pivotOverlay.length ? 74 : 15), bottom = height - 34, top = 26;
     if (right <= left) return;
     const stride = (right - left) / bars.length;
     plot = { left, right, stride };
@@ -707,7 +735,10 @@ export function mountStructures(main, book, getFeed) {
       }
     }
     ctx.restore();
+    drawPivotOverlay(ctx, palette, { right, top, bottom, x }, pivotOverlay, pivotComparison.overlayUnit());
     paintReadout(bars[index]);
+    const reading = pivotComparison.overlayReading(bars[index][0]);
+    if (reading) candleReadout.append(reading);
   }
 
   function deliveryOptions(leg) {
@@ -843,7 +874,7 @@ export function mountStructures(main, book, getFeed) {
     loadCandles();
     main.querySelector('#structure-history').scrollIntoView({ block: 'start' });
   });
-  candleSeries.addEventListener('change', () => chartAction('reset'));
+  candleSeries.addEventListener('change', () => { updatePivotSeries(); chartAction('reset'); });
   chartView.addEventListener('change', paintCandles);
   candlePanel.addEventListener('click', event => {
     const button = event.target.closest('button');
@@ -892,6 +923,6 @@ export function mountStructures(main, book, getFeed) {
         if (selected) { paintCurve(); paintQuotes(); }
       }
     },
-    dispose() { request?.abort(); referenceRequest?.abort(); resize.disconnect(); },
+    dispose() { request?.abort(); referenceRequest?.abort(); pivotComparison.dispose(); resize.disconnect(); },
   };
 }

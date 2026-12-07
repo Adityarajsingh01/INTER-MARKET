@@ -1,5 +1,5 @@
 import { candleSigma, canvasContext, clamp, drawSigma, formatValue, mountSigmaToggle, sigmaBounds, tickStep } from './chart.mjs';
-import { contractLabel, currentMonth, isQuarter, liveBoardReader, typeLabel } from './curve-engine.mjs';
+import { contractLabel, currentMonth, genericFront, isQuarter, liveBoardReader, typeLabel } from './curve-engine.mjs';
 
 const firstDay = '2021-01-01';
 const hour = 3_600_000;
@@ -13,12 +13,6 @@ const number = new Intl.NumberFormat('en-GB');
 const products = ['spread', 'fly'].flatMap(family => [3, 6, 12].map(tenor => [family, tenor]));
 const ranges = [[7, '1W'], [30, '1M'], [90, '3M'], [365, '1Y'], [0, 'All loaded']];
 const selection = { market: 'SR3', product: 'spread/3', contract: 'rolling', generic: '1', from: firstDay };
-
-function nextQuarter(now = new Date()) {
-  let front = now.getUTCFullYear() * 12 + now.getUTCMonth();
-  do { front++; } while (!isQuarter(front));
-  return front;
-}
 
 function lowerBound(candles, stamp) {
   let first = 0, end = candles.length;
@@ -113,7 +107,7 @@ export function mountHourly(main, book, marketNames, getFeed) {
     const spread = family === 'spread';
     const prefix = spread ? 'S' : 'G';
     genericLabel.textContent = spread ? 'Generic spread' : 'Generic fly';
-    const front = nextQuarter();
+    const front = genericFront(fields.market.value);
     const ranks = spread ? [...book.listed.values()]
       .filter(item => item.market === fields.market.value && item.family === family && item.tenor === Number(size)
         && item.start >= front && isQuarter(item.start))
@@ -291,7 +285,7 @@ export function mountHourly(main, book, marketNames, getFeed) {
     const label = `${marketNames[selection.market]} · ${typeLabel(family, Number(tenor))}`;
     title.textContent = rolling ? `${label} · ${fields.generic.selectedOptions[0].textContent}` : label;
     method.textContent = rolling
-      ? 'The generic number is the quarterly start position. Positions roll on Mar 1, Jun 1, Sep 1 and Dec 1 UTC.'
+      ? 'The first generic starts at the nearest unexpired quarterly contract. Positions roll on the UTC date after the last trading day.'
       : fields.contract.selectedOptions[0].textContent + ' · Listed only';
     coverage.textContent = '';
     view = bounds = plot = null;
@@ -305,7 +299,7 @@ export function mountHourly(main, book, marketNames, getFeed) {
     spreadQuote = undefined;
     if (family === 'spread') {
       const now = new Date();
-      const front = nextQuarter(now);
+      const front = genericFront(selection.market, now);
       const delivery = rolling ? front + (Number(selection.generic) - 1) * 3 : Number(selection.contract);
       spreadQuote = { market: selection.market, tenor: Number(tenor), delivery, pending: true };
       currentContract.textContent = contractLabel(family, delivery, Number(tenor));

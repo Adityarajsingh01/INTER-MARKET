@@ -1,0 +1,92 @@
+<header class="oi-page-heading"><div><h1>Open Interest</h1><p>Quarterly futures · SOFR, SONIA, Euribor and €STR</p></div><button type="button" class="button small" id="oiReload">Refresh</button></header>
+<div class="oitk" id="oiTick" hidden>
+    <span class="oitk-h" id="oiTickH" title="Contracts with the strongest OI build-up on their latest recorded day, ranked by z (OI change in units of the contract's typical daily change). Hover pauses; click opens it in Open interest.">OI build-up</span>
+    <div class="oitk-v"><div class="oitk-r" id="oiTickR"></div></div>
+  </div>
+  <div id="tab-oi">
+    <section class="card">
+      <div class="bar">
+        <h2>Open interest · daily flows</h2>
+        <nav class="tabs subtabs" role="tablist" aria-label="Market" id="oiMkTabs"></nav>
+        <label class="ctl">Days <select id="oiDays"><option value="10">10</option><option value="20">20</option><option value="0">All</option></select></label>
+        <label class="ctl">Cells show <select id="oiCell"><option value="doi">OI change</option><option value="dpx">Price change (bp)</option><option value="z">OI z-score</option></select></label>
+        <label class="ctl" title="Summary columns, curve bars and strategy flows over 1 or 5 trading days, ending on the selected day">Change over
+          <select id="oiPer"><option value="1">1 day</option><option value="5">5 days</option></select></label>
+        <label class="ctl" title="An OI change smaller than this fraction of the contract's typical daily change (RMS of its last 20 daily changes) counts as stagnant">Stagnant if |z| &lt;
+          <input type="number" id="oiFlat" class="tol" min="0" step="0.1"></label>
+        <span class="grow"></span>
+        <span class="meta" id="oiStatus" role="status"></span>
+      </div>
+      <div class="oi-summary" id="oiSummary"></div>
+      <details id="oiCompare" class="oi-compare">
+        <summary>Compare contract months <span class="meta" id="oiCompareCount"></span></summary>
+        <div class="oi-compare-controls">
+          <label class="ctl">Compare <select id="oiCompareScope">
+            <option value="market">Months in one market</option>
+            <option value="delivery">Same delivery across markets</option>
+          </select></label>
+          <label class="ctl" id="oiCompareDeliveryControl" hidden>Delivery <select id="oiCompareDelivery"></select></label>
+          <label class="check"><input type="checkbox" id="oiCompareZero"> Zero base</label>
+          <label class="ctl" id="oiCompareBaseControl" hidden>Base date <select id="oiCompareBase"></select></label>
+          <label class="ctl" id="oiCompareUnitsControl" hidden>Change units <select id="oiCompareUnits">
+            <option value="contracts">Contracts</option>
+            <option value="percent">Percent (%)</option>
+          </select></label>
+          <div class="control-group" id="oiCompareMonthActions">
+            <button type="button" class="button small" id="oiCompareAll">Select all months</button>
+            <button type="button" class="button small" id="oiCompareClear">Clear selection</button>
+          </div>
+        </div>
+        <fieldset class="oi-month-options" id="oiCompareMonths"><legend>Contract months</legend></fieldset>
+        <p class="oi-compare-note meta" id="oiCompareNote" role="status" hidden></p>
+        <div class="chart-legend price-curve-legend oi-compare-legend" id="oiCompareLegend" role="group" aria-label="Show or hide market lines" hidden></div>
+        <div class="oi-compare-results">
+          <div class="chart-shell oi-compare-chart" id="oiCompareChart"></div>
+          <div class="scroll oi-compare-table">
+            <table aria-label="Selected contracts ranked by open interest">
+              <thead><tr><th scope="col" id="oiCompareRowName">Contract</th><th scope="col" id="oiCompareAsOf">Latest OI</th><th scope="col" id="oiCompareChange">Window ΔOI</th></tr></thead>
+              <tbody id="oiCompareRanking"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+      <div class="oi-legend" id="oiLegend"></div>
+      <div class="scroll"><table id="oiTable" class="oi" aria-label="Daily open interest by contract"></table></div>
+      <div id="oiDrill"></div>
+    </section>
+
+    <section class="card">
+      <div class="bar"><h2>OI change along the curve</h2><span class="meta" id="oiCurveMeta"></span></div>
+      <div class="sp-grid" id="oiCurve"></div>
+    </section>
+
+    <section class="card">
+      <div class="bar">
+        <h2>Strategies · who moved them</h2>
+        <label class="ctl">Strategy <select id="oiStrat"></select></label>
+        <label class="ctl" title="Your side of the strategy: risk legs are the ones whose positioning could move it against you">Position
+          <select id="oiPos"><option value="1">Long</option><option value="-1">Short</option></select></label>
+        <span class="meta" id="oiStratMeta"></span>
+      </div>
+      <div class="scroll"><table id="oiStTable" class="oi oi-st" aria-label="Strategy leg contributions"></table></div>
+    </section>
+
+    <section class="card">
+      <p class="note">
+        QuantHub publishes these figures after the trading session. The dashboard saves them locally and fills in contracts as data arrives. Higher futures prices imply lower rates.<br>
+        <b>Flow</b> pairs the OI change with the price change: <b>long build-up</b> (price ↑ OI ↑, new buyers), <b>short build-up</b>
+        (price ↓ OI ↑, new sellers), <b>short covering</b> (price ↑ OI ↓) and <b>long liquidation</b> (price ↓ OI ↓). Flow labels describe how price and OI moved together. z = the OI change ÷ the
+        contract's typical daily change (root mean square of its last 20 daily changes), so a steady build-up keeps showing as
+        one; under the stagnant |z| (1% of OI before there are 5 earlier days) it is stagnant. Colour strength = |z|.<br>
+        <b>New OI</b>: the average price of the days OI rose in the recorded history, the side that pushed those days (more OI on
+        long build-up days = longs) and that side's profit (bp) at the selected day. Negative = that side is losing money and could be
+        forced out. <b>Dashed outline</b>: a neighbouring contract had a similar OI change on the same day, which may be calendar-spread
+        flow rather than outright positioning. <b>Faded</b>: within 30 days of expiry (OI falls into expiry anyway).
+        Click a contract for its price / OI chart; click a date to move the summary, curve and strategies to that day.<br>
+        <b>Strategies</b>: each leg's price change × weight is its share of the strategy's move; the verdict says whether the move came
+        mostly from legs where OI was building (new money), unwinding, or stagnant. <b>Risk legs</b> for your position: a leg where the
+        side you are on is losing money (its liquidation would move the leg against you), or where fresh build-up / covering
+        (|z| ≥ 1.5) is pushing against you.
+      </p>
+    </section>
+  </div>
